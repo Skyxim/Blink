@@ -1,0 +1,14 @@
+# Tuist & Xcode 生成产物
+*.xcodeproj
+*.xcworkspace
+Derived/
+DerivedData/
+Tuist/.build/
+.build/
+xcuserdata/
+dist/
+
+# macOS 系统文件
+.DS_Store
+*.swp
+*~
