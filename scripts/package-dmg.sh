@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mosa 本地与 CI 通用无证书打包脚本（ad-hoc 签名 -> DMG + ZIP + SHA256SUMS）
+# Mosa 本地与 CI 通用无证书打包脚本（ad-hoc 签名 -> DMG + SHA256SUMS）
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -176,11 +176,9 @@ echo "MLX 资源校验通过：$METALLIB_PATH"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 DMG_NAME="Mosa-${VERSION}-arm64.dmg"
-ZIP_NAME="Mosa-${VERSION}-arm64.zip"
 DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
-ZIP_PATH="$OUTPUT_DIR/$ZIP_NAME"
 
-rm -f "$DMG_PATH" "$ZIP_PATH" "$OUTPUT_DIR/SHA256SUMS.txt"
+rm -f "$DMG_PATH" "$OUTPUT_DIR/SHA256SUMS.txt"
 
 echo "正在生成 DMG: $DMG_NAME"
 hdiutil create \
@@ -190,14 +188,11 @@ hdiutil create \
     -format UDZO \
     "$DMG_PATH"
 
-echo "正在生成 ZIP: $ZIP_NAME"
-ditto -c -k --sequesterRsrc --keepParent "$STAGING_DIR/Mosa.app" "$ZIP_PATH"
-
 echo "正在生成 SHA256SUMS.txt..."
 (
     cd "$OUTPUT_DIR"
-    shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
+    shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt
 )
 
 echo "打包完成，产物位于: $OUTPUT_DIR"
-ls -lh "$OUTPUT_DIR/$DMG_NAME" "$OUTPUT_DIR/$ZIP_NAME" "$OUTPUT_DIR/SHA256SUMS.txt"
+ls -lh "$OUTPUT_DIR/$DMG_NAME" "$OUTPUT_DIR/SHA256SUMS.txt"

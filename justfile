@@ -47,7 +47,7 @@ test: generate
         CODE_SIGN_IDENTITY="-" \
         CODE_SIGNING_REQUIRED=NO
 
-# 构建并打包无证书 DMG、ZIP 与 SHA256SUMS
+# 构建并打包无证书 DMG 与 SHA256SUMS
 package version="0.1.0" output_dir="dist":
     ./scripts/package-dmg.sh --version "{{version}}" --output-dir "{{output_dir}}"
 

@@ -433,7 +433,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
             let hits: [String] = try await withThrowingTaskGroup(of: [String]?.self) { group in
                 group.addTask {
                     let session = LanguageModelSession(model: model, instructions: instructions)
-                    let options = GenerationOptions(samplingMode: .greedy)
+                    let options = Self.makeGreedyGenerationOptions()
                     let response = try await session.respond(
                         to: userPrompt,
                         generating: CompactNodeDecisionsDTO.self,
@@ -777,7 +777,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
         try await withThrowingTaskGroup(of: Bool.self) { group in
             group.addTask {
                 let session = LanguageModelSession(model: model, instructions: instructions)
-                let options = GenerationOptions(samplingMode: .greedy)
+                let options = Self.makeGreedyGenerationOptions()
                 let stream = session.streamResponse(
                     to: chunkPrompt,
                     generating: RedactionAnalysis.self,
@@ -883,6 +883,15 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
         return max(256, Int(Double(remaining) * 0.7))
     }
 
+    /// 兼容 macOS 26 SDK（`sampling:`）与 macOS 27 SDK（`samplingMode:`）的贪婪解码配置。
+    private static func makeGreedyGenerationOptions() -> GenerationOptions {
+        #if compiler(>=6.4)
+        GenerationOptions(samplingMode: .greedy)
+        #else
+        GenerationOptions(sampling: .greedy)
+        #endif
+    }
+
     private func classifyError(_ error: Error) -> ErrorDisposition {
         if error is CancellationError {
             return .cancelled
@@ -891,6 +900,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
             return .timedOut
         }
 
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             if let lmError = error as? LanguageModelError {
                 switch lmError {
@@ -924,6 +934,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
                 }
             }
         }
+        #endif
 
         if let genError = error as? LanguageModelSession.GenerationError {
             switch genError {

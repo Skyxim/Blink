@@ -37,7 +37,7 @@
 - `just generate`：仅重新生成 `Mosa.xcworkspace`（不自动打开 Xcode）
 - `just build` / `just build-release`：使用 ad-hoc 签名构建 Debug / Release 版本
 - `just test`：生成工程并运行全部单元测试（含 60 秒单测超时限制）
-- `just package [version] [output_dir]`：执行 Release 构建、校验签名与 `default.metallib` 资源并打包无证书 DMG、ZIP 与 `SHA256SUMS.txt`（默认版本 `0.1.0`，输出至 `dist/`）
+- `just package [version] [output_dir]`：执行 Release 构建、校验签名与 `default.metallib` 资源并打包无证书 DMG 与 `SHA256SUMS.txt`（默认版本 `0.1.0`，输出至 `dist/`）
 - `just setup-local-sign` / `just package-local [version]`：在本机登录钥匙串初始化个人自签名证书并用其本地签名打包（仅存本机不入库，解决本地反复替换 `Mosa.app` 后录屏/辅助功能权限失效问题）
 - `just clean`：清理生成工程、构建缓存与 `dist/` 产物
 
@@ -72,7 +72,7 @@ xcodebuild test \
 
 ### 本地无证书打包
 
-使用仓库自带脚本可生成面向 `arm64` 的 DMG 镜像、ZIP 压缩包与 SHA-256 校验文件，并自动校验 `Mosa.app` 仅包含 ad-hoc 签名及内置 MLX `default.metallib` 着色器库：
+使用仓库自带脚本可生成面向 `arm64` 的 DMG 镜像与 SHA-256 校验文件，并自动校验 `Mosa.app` 仅包含 ad-hoc 签名及内置 MLX `default.metallib` 着色器库：
 
 ```bash
 ./scripts/package-dmg.sh --version <ver>
@@ -81,7 +81,6 @@ xcodebuild test \
 产物默认输出至 `dist/` 目录，包含：
 
 - `dist/Mosa-<ver>-arm64.dmg`
-- `dist/Mosa-<ver>-arm64.zip`
 - `dist/SHA256SUMS.txt`
 
 ## 开源分发安装与首次运行说明

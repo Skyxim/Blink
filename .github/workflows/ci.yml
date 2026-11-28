@@ -64,7 +64,7 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO
 
-      - name: 验证 Release 构建与 DMG/ZIP 打包
+      - name: 验证 Release 构建与 DMG 打包
         run: ./scripts/package-dmg.sh --version "ci-${{ github.run_number }}" --output-dir dist
 
       - name: 上传构建与打包产物

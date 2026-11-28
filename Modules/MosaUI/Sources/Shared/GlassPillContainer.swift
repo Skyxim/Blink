@@ -126,9 +126,11 @@ public final class GlassPillContainer: NSView {
     private func setupSurfaces(style: NSGlassEffectView.Style) {
         glassView.style = style
         glassView.cornerRadius = cornerRadius
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             glassView.effectIsInteractive = isInteractiveGlass
         }
+        #endif
         glassView.translatesAutoresizingMaskIntoConstraints = false
 
         fallbackSurface.wantsLayer = true
