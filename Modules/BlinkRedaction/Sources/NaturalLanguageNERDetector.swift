@@ -43,7 +43,10 @@ public struct NaturalLanguageNERDetector: Sendable {
         config: RedactionConfig,
         sceneGraph: ScreenSceneGraph? = nil
     ) -> [RuleMatch] {
-        guard config.enableNaturalLanguageNER, !lines.isEmpty else {
+        guard config.enableNaturalLanguageNER,
+              config.detectPersonNames || config.detectAddresses || config.detectOrganizations,
+              !lines.isEmpty
+        else {
             return []
         }
 
@@ -67,6 +70,16 @@ public struct NaturalLanguageNERDetector: Sendable {
             ) { tag, tokenRange in
                 guard let tag, let mapped = mapTag(tag) else {
                     return true
+                }
+                switch mapped.category {
+                case .personName where !config.detectPersonNames:
+                    return true
+                case .address where !config.detectAddresses:
+                    return true
+                case .organization where !config.detectOrganizations:
+                    return true
+                default:
+                    break
                 }
                 guard let cleanedRange = trimmedRange(tokenRange, in: text) else {
                     return true

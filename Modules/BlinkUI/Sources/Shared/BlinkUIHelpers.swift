@@ -21,7 +21,7 @@ public extension SensitiveCategory {
         case .idNumber: "证件号"
         case .financial: "财务/卡号"
         case .credential: "密钥/凭证"
-        case .internalHost: "内网/主机"
+        case .internalHost: "IP/主机"
         case .organization: "组织机构"
         case .custom: "自定义"
         }

@@ -60,6 +60,8 @@ public enum DecisionVerifier {
         let directiveLower = (customDirective ?? "").lowercased()
         let directiveExplicitlyMentionsGeo = directiveLower.contains("国家") || directiveLower.contains("地区") || directiveLower.contains("城市") || directiveLower.contains("country") || directiveLower.contains("city") || directiveLower.contains("state")
         let directiveExplicitlyMentionsBrand = directiveLower.contains("品牌") || directiveLower.contains("软件") || directiveLower.contains("平台") || directiveLower.contains("brand") || directiveLower.contains("logo")
+        let directiveExplicitlyMentionsPrivateIP = directiveLower.contains("内网") || directiveLower.contains("私有") || directiveLower.contains("私网") || directiveLower.contains("局域网") || directiveLower.contains("private") || directiveLower.contains("lan")
+        let directiveExplicitlyMentionsPublicIP = directiveLower.contains("公网") || directiveLower.contains("外网") || directiveLower.contains("public ip") || directiveLower.contains("所有ip") || directiveLower.contains("全部ip")
 
         var suggestions: [RedactionSuggestion] = []
         var cancelledFastIDs: Set<SuggestionID> = []
@@ -136,12 +138,15 @@ public enum DecisionVerifier {
             guard let stitched = slot.stitchedSpan else { continue }
             let rawText = stitched.logicalText
 
-            // L5 确定性守卫：宏观地名、公共品牌、空值占位与类型形态核验。
+            // L5 确定性守卫：宏观地名、公共品牌、IP 范围开关、空值占位与类型形态核验。
             if !passesSemanticGuards(
                 text: rawText,
                 category: hit.category,
+                config: config,
                 allowGeoOverride: directiveExplicitlyMentionsGeo,
-                allowBrandOverride: directiveExplicitlyMentionsBrand
+                allowBrandOverride: directiveExplicitlyMentionsBrand,
+                allowPrivateIPOverride: directiveExplicitlyMentionsPrivateIP,
+                allowPublicIPOverride: directiveExplicitlyMentionsPublicIP
             ) {
                 continue
             }
@@ -204,8 +209,11 @@ public enum DecisionVerifier {
             if !passesSemanticGuards(
                 text: actualMatched,
                 category: spanHit.category,
+                config: config,
                 allowGeoOverride: directiveExplicitlyMentionsGeo,
-                allowBrandOverride: directiveExplicitlyMentionsBrand
+                allowBrandOverride: directiveExplicitlyMentionsBrand,
+                allowPrivateIPOverride: directiveExplicitlyMentionsPrivateIP,
+                allowPublicIPOverride: directiveExplicitlyMentionsPublicIP
             ) {
                 continue
             }
@@ -345,8 +353,11 @@ public enum DecisionVerifier {
     private static func passesSemanticGuards(
         text: String,
         category: SensitiveCategory,
+        config: RedactionConfig,
         allowGeoOverride: Bool,
-        allowBrandOverride: Bool
+        allowBrandOverride: Bool,
+        allowPrivateIPOverride: Bool,
+        allowPublicIPOverride: Bool
     ) -> Bool {
         if PublicEntityGuard.isEmptyPlaceholder(text) {
             return false
@@ -356,6 +367,21 @@ public enum DecisionVerifier {
         }
         if category == .organization, !allowBrandOverride, PublicEntityGuard.isPublicBrandOrOrganization(text) {
             return false
+        }
+        // IP 地址范围守卫：严格尊重「公网 IP」与「内网/私有 IP」分离开关，避免 AI 越权打码已关闭的内网/回环 IP。
+        if let ipScope = PublicEntityGuard.classifyIPAddress(text) {
+            switch ipScope {
+            case .nonSensitive:
+                return false
+            case .privateNetwork:
+                if !config.detectPrivateIPAddresses && !allowPrivateIPOverride {
+                    return false
+                }
+            case .publicNetwork:
+                if !config.detectPublicIPAddresses && !allowPublicIPOverride {
+                    return false
+                }
+            }
         }
         return true
     }

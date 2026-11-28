@@ -61,7 +61,7 @@ public enum StructuredFastMatcher {
                 "收货地址", "联系地址", "家庭地址", "办公地址", "详细地址", "地址", "住址",
                 "address",
             ],
-            isEnabledInConfig: { $0.enableNaturalLanguageNER }
+            isEnabledInConfig: { $0.detectAddresses }
         ),
         SensitiveLabelPattern(
             category: .personName,
@@ -69,7 +69,7 @@ public enum StructuredFastMatcher {
                 "收货人", "联系人", "紧急联系人", "姓名", "员工姓名", "真实姓名", "户名", "开户名", "收款人", "付款人", "持卡人",
                 "recipient", "contactname", "fullname", "personname",
             ],
-            isEnabledInConfig: { $0.enableNaturalLanguageNER }
+            isEnabledInConfig: { $0.detectPersonNames }
         ),
     ]
 

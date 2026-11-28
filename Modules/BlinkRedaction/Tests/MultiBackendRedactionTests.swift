@@ -407,7 +407,7 @@ struct MultiBackendRedactionTests {
         )
         let dynamicSettings = AppSettings(
             aiRedactionEnabled: true,
-            fastRedaction: FastRedactionPreferences(naturalLanguageNER: false),
+            fastRedaction: FastRedactionPreferences(personName: false, address: false, organization: false),
             aiEnginePreference: .embeddedMLX
         )
         let image = Self.makeBlankImage()

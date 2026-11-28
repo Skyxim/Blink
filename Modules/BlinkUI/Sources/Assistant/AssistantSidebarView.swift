@@ -237,10 +237,7 @@ struct AssistantSidebarView: View {
 
                 Spacer()
 
-                if session.isRunningRedaction {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if !session.suggestions.isEmpty {
+                if !session.suggestions.isEmpty {
                     let allEnabled = enabledSuggestionCount == session.suggestions.count
                     Button(allEnabled ? "全不选" : "全选") {
                         session.setAllSuggestionsEnabled(!allEnabled)
@@ -248,13 +245,8 @@ struct AssistantSidebarView: View {
                     .buttonStyle(.borderless)
                     .font(.system(size: 11.5))
                     .foregroundStyle(Color.accentColor)
+                    .disabled(session.isRunningRedaction)
                 }
-            }
-
-            if let stageMessage = session.stageMessage, !stageMessage.isEmpty {
-                Text(stageMessage)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
             }
 
             // 温和分级内联横幅区
@@ -328,6 +320,22 @@ struct AssistantSidebarView: View {
                 }
                 .frame(maxHeight: .infinity)
             }
+
+            // 固定高度底部状态栏：展示进度与耗时，避免进度出现/消失时导致上方建议列表上下跳动。
+            HStack(spacing: 6) {
+                if session.isRunningRedaction {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Text(session.stageMessage ?? " ")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 16)
+            .opacity((session.isRunningRedaction || !(session.stageMessage ?? "").isEmpty) ? 1 : 0)
         }
         .padding(12)
         .frame(maxHeight: .infinity)

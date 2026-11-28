@@ -298,6 +298,108 @@ public enum RedactionValidators {
         return true
     }
 
+    /// 校验网卡 MAC 地址（要求分隔符一致，排除全零与全 F 广播地址）。
+    public static func isValidMACAddress(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let separator: Character
+        if trimmed.contains(":"), !trimmed.contains("-") {
+            separator = ":"
+        } else if trimmed.contains("-"), !trimmed.contains(":") {
+            separator = "-"
+        } else {
+            return false
+        }
+        let parts = trimmed.split(separator: separator, omittingEmptySubsequences: false)
+        guard parts.count == 6 else { return false }
+        for part in parts {
+            guard part.count == 2, part.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                return false
+            }
+        }
+        let lower = trimmed.lowercased()
+        if lower == "00:00:00:00:00:00" || lower == "00-00-00-00-00-00"
+            || lower == "ff:ff:ff:ff:ff:ff" || lower == "ff-ff-ff-ff-ff-ff"
+        {
+            return false
+        }
+        return true
+    }
+
+    /// 校验 HTTP/HTTPS 网址（要求具备合法主机名且非空）。
+    public static func isValidURL(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)]}'\""))
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host(percentEncoded: false),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return host.contains(".") || host.lowercased() == "localhost"
+    }
+
+    /// 校验中国大陆固定电话（3 位或 4 位区号 + 连字符/空格 + 7–8 位号码）。
+    public static func isValidChineseLandline(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(whereSeparator: { $0 == "-" || $0 == " " })
+        guard parts.count == 2 else { return false }
+        let area = String(parts[0])
+        let number = String(parts[1])
+        guard area.allSatisfy({ $0.isASCII && $0.isNumber }),
+              number.allSatisfy({ $0.isASCII && $0.isNumber }),
+              area.hasPrefix("0"),
+              (7 ... 8).contains(number.count)
+        else {
+            return false
+        }
+        if area.count == 3 {
+            return area == "010" || area.hasPrefix("02")
+        }
+        if area.count == 4 {
+            let second = area[area.index(after: area.startIndex)]
+            return ("3" ... "9").contains(second)
+        }
+        return false
+    }
+
+    /// 校验中国大陆普通车牌（7 位）与新能源车牌（8 位），排除 `I`/`O` 并要求主体含至少 2 位数字。
+    public static func isValidChineseLicensePlate(_ candidate: String) -> Bool {
+        let compact = candidate.filter { !($0 == "·" || $0 == "•" || $0 == "-" || $0.isWhitespace) }
+        let chars = Array(compact)
+        guard chars.count == 7 || chars.count == 8 else { return false }
+        let provinces: Set<Character> = Set("京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼")
+        guard provinces.contains(chars[0]) else { return false }
+
+        let cityChar = chars[1]
+        guard cityChar.isASCII, cityChar.isUppercase, cityChar != "I", cityChar != "O" else {
+            return false
+        }
+        let body = chars[2...]
+        let digitCount = body.filter { $0.isASCII && $0.isNumber }.count
+        guard digitCount >= 2 else { return false }
+
+        if chars.count == 8 {
+            // 新能源小型车（D/F 开头 + 1 位字母/数字 + 4 位数字）或大型车（5 位数字 + D/F 结尾）。
+            let bodyChars = Array(body)
+            let isSmallEV = (bodyChars[0] == "D" || bodyChars[0] == "F")
+                && bodyChars[2 ... 5].allSatisfy({ $0.isASCII && $0.isNumber })
+            let isLargeEV = (bodyChars[5] == "D" || bodyChars[5] == "F")
+                && bodyChars[0 ... 4].allSatisfy({ $0.isASCII && $0.isNumber })
+            return isSmallEV || isLargeEV
+        }
+
+        // 普通 7 位车牌：后 5 位不允许 I/O，末位允许特殊后缀字。
+        let specialSuffix: Set<Character> = Set("挂学警港澳")
+        for (idx, ch) in body.enumerated() {
+            if idx == 4, specialSuffix.contains(ch) { continue }
+            guard ch.isASCII, (ch.isNumber || (ch.isUppercase && ch != "I" && ch != "O")) else {
+                return false
+            }
+        }
+        return true
+    }
+
     /// 计算字符串的香农熵（单位：bits/char）。
     public static func shannonEntropy(_ text: String) -> Double {
         guard !text.isEmpty else { return 0 }
@@ -410,12 +512,12 @@ public struct RuleRedactionEngine: Sendable {
 
     /// 内置结构化规则清单（高敏优先，避免低敏规则误吞高敏片段）。
     private static let builtInRules: [RuleDescriptor] = [
-        // 1. 已知前缀 API Key / Token / JWT / Bearer
+        // 1. 已知前缀 API Key / Token / JWT / Bearer / 含凭证数据库连接串
         RuleDescriptor(
             id: "credential.known-prefix",
             category: .credential,
             reason: "疑似密钥或访问令牌",
-            pattern: #"(?:sk-[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9\-]{16,}|Bearer\s+[A-Za-z0-9._~+/=\-]{16,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"#,
+            pattern: #"(?:sk-[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9\-]{16,}|Bearer\s+[A-Za-z0-9._~+/=\-]{16,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}|(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp)://[^:\s/]+:[^@\s/]+@[^\s]+)"#,
             isEnabledInConfig: { $0.detectCredentials },
             defaultEnabledState: { _ in true },
             validator: { candidate, _, _ in candidate.count >= 16 }
@@ -485,28 +587,104 @@ public struct RuleRedactionEngine: Sendable {
                 RedactionValidators.isValidPhone(candidate)
             }
         ),
-        // 7. IPv4 地址
+        // 6b. 中国大陆固定电话 / 座机（显式区号分隔）
         RuleDescriptor(
-            id: "ip.v4",
-            category: .internalHost,
-            reason: "IPv4 地址",
-            pattern: #"(?:\d{1,3}\.){3}\d{1,3}"#,
-            isEnabledInConfig: { $0.detectIPAddresses },
-            defaultEnabledState: { $0.enableIPByDefault },
-            validator: { candidate, line, range in
-                RedactionValidators.isValidIPAddress(candidate, in: line, matchRange: range)
+            id: "phone.landline",
+            category: .phone,
+            reason: "固定电话号码",
+            pattern: #"(?<!\d)0(?:10|2\d|[3-9]\d{2})[\-\s]\d{7,8}(?!\d)"#,
+            isEnabledInConfig: { $0.detectPhones },
+            defaultEnabledState: { _ in true },
+            validator: { candidate, _, _ in
+                RedactionValidators.isValidChineseLandline(candidate)
             }
         ),
-        // 8. IPv6 地址
+        // 7. 中国大陆车牌号（普通燃油与新能源绿牌）
         RuleDescriptor(
-            id: "ip.v6",
+            id: "vehicle.cn-license-plate",
+            category: .idNumber,
+            reason: "车牌号",
+            pattern: #"(?<![\p{Han}A-Za-z0-9])[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-HJ-NP-Z][·•\s\-]?(?:[DF][A-HJ-NP-Z0-9]\d{4}|\d{5}[DF]|[A-HJ-NP-Z0-9]{4}[A-HJ-NP-Z0-9挂学警港澳])(?![A-Za-z0-9])"#,
+            isEnabledInConfig: { $0.detectLicensePlates },
+            defaultEnabledState: { _ in true },
+            validator: { candidate, _, _ in
+                RedactionValidators.isValidChineseLicensePlate(candidate)
+            }
+        ),
+        // 8a. 公网 IPv4 地址（默认开启；自动豁免内网、回环、子网掩码与公共 DNS）
+        RuleDescriptor(
+            id: "ip.public.v4",
             category: .internalHost,
-            reason: "IPv6 地址",
-            pattern: #"(?<![A-Fa-f0-9:])(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{0,4}(?![A-Fa-f0-9:])|(?<![A-Fa-f0-9:])::(?:[A-Fa-f0-9]{1,4}:){0,6}[A-Fa-f0-9]{1,4}(?![A-Fa-f0-9:])"#,
-            isEnabledInConfig: { $0.detectIPAddresses },
+            reason: "公网 IPv4 地址",
+            pattern: #"(?:\d{1,3}\.){3}\d{1,3}"#,
+            isEnabledInConfig: { $0.detectPublicIPAddresses },
             defaultEnabledState: { $0.enableIPByDefault },
             validator: { candidate, line, range in
                 RedactionValidators.isValidIPAddress(candidate, in: line, matchRange: range)
+                    && PublicEntityGuard.classifyIPAddress(candidate) == .publicNetwork
+            }
+        ),
+        // 8b. 内网 / 私有 IPv4 地址（默认关闭，用户可按需开启）
+        RuleDescriptor(
+            id: "ip.private.v4",
+            category: .internalHost,
+            reason: "内网 IPv4 地址",
+            pattern: #"(?:\d{1,3}\.){3}\d{1,3}"#,
+            isEnabledInConfig: { $0.detectPrivateIPAddresses },
+            defaultEnabledState: { $0.enableIPByDefault },
+            validator: { candidate, line, range in
+                RedactionValidators.isValidIPAddress(candidate, in: line, matchRange: range)
+                    && PublicEntityGuard.classifyIPAddress(candidate) == .privateNetwork
+            }
+        ),
+        // 9a. 公网 IPv6 地址（默认开启；完整支持中间/首尾 `::` 压缩格式）
+        RuleDescriptor(
+            id: "ip.public.v6",
+            category: .internalHost,
+            reason: "公网 IPv6 地址",
+            pattern: #"(?<![A-Fa-f0-9:])(?:[A-Fa-f0-9]{1,4}(?::{1,2}[A-Fa-f0-9]{1,4}){1,7}|(?:[A-Fa-f0-9]{1,4}:){1,7}:|::(?:[A-Fa-f0-9]{1,4}:){0,6}[A-Fa-f0-9]{1,4})(?![A-Fa-f0-9:])"#,
+            isEnabledInConfig: { $0.detectPublicIPAddresses },
+            defaultEnabledState: { $0.enableIPByDefault },
+            validator: { candidate, line, range in
+                RedactionValidators.isValidIPAddress(candidate, in: line, matchRange: range)
+                    && PublicEntityGuard.classifyIPAddress(candidate) == .publicNetwork
+            }
+        ),
+        // 9b. 内网 / 私有 IPv6 地址（ULA / 链路本地，默认关闭）
+        RuleDescriptor(
+            id: "ip.private.v6",
+            category: .internalHost,
+            reason: "内网 IPv6 地址",
+            pattern: #"(?<![A-Fa-f0-9:])(?:[A-Fa-f0-9]{1,4}(?::{1,2}[A-Fa-f0-9]{1,4}){1,7}|(?:[A-Fa-f0-9]{1,4}:){1,7}:|::(?:[A-Fa-f0-9]{1,4}:){0,6}[A-Fa-f0-9]{1,4})(?![A-Fa-f0-9:])"#,
+            isEnabledInConfig: { $0.detectPrivateIPAddresses },
+            defaultEnabledState: { $0.enableIPByDefault },
+            validator: { candidate, line, range in
+                RedactionValidators.isValidIPAddress(candidate, in: line, matchRange: range)
+                    && PublicEntityGuard.classifyIPAddress(candidate) == .privateNetwork
+            }
+        ),
+        // 10. 网卡 MAC 地址（默认关闭）
+        RuleDescriptor(
+            id: "network.mac-address",
+            category: .internalHost,
+            reason: "MAC 地址",
+            pattern: #"(?<![A-Fa-f0-9:\-])(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}(?![A-Fa-f0-9:\-])"#,
+            isEnabledInConfig: { $0.detectMACAddresses },
+            defaultEnabledState: { _ in true },
+            validator: { candidate, _, _ in
+                RedactionValidators.isValidMACAddress(candidate)
+            }
+        ),
+        // 11. 网址与链接（HTTP/HTTPS，默认关闭）
+        RuleDescriptor(
+            id: "network.url",
+            category: .internalHost,
+            reason: "网址与链接",
+            pattern: #"https?://[^\s<>"{}|\\^`\[\]（）【】，。；！？]+"#,
+            isEnabledInConfig: { $0.detectURLs },
+            defaultEnabledState: { _ in true },
+            validator: { candidate, _, _ in
+                RedactionValidators.isValidURL(candidate)
             }
         ),
     ]

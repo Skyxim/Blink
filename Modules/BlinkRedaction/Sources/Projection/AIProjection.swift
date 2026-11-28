@@ -154,10 +154,11 @@ public struct AIProjection: Sendable {
     - 键为英文类别，值为编号整数数组，只写有命中的类别：
       person_name 人名 / phone 电话 / email 邮箱 / address 详细住址 / id_number 证件号 /
       account 银行卡或账号 / money 金额薪资 / credential 密码密钥令牌 /
-      internal_host 内网主机或IP / organization 非公开组织或群名 / face_or_qr 头像人脸二维码 / other 其他
+      internal_host 公网IP或主机 / organization 非公开组织或群名 / face_or_qr 头像人脸二维码 / other 其他
     - 若某编号是一段较长正文且仅其中局部敏感，写入 spans：[{"id":编号,"text":"原文片段","type":类别}]
     - 表格整列数据都敏感时可写 columns：["c3"]（表头永不打码）。
     - 国家、省、州、城市等宏观地名单独出现时不打码；知名公开品牌/软件名默认不打码；仅含街道门牌的完整住址算 address。
+    - IP 地址默认仅对公网 IP 打码；内网/私网 IP（如 192.168.x.x、10.x.x.x、172.16-31.x.x）、回环（127.0.0.1）与公共 DNS 除非用户明确要求否则不打码。
     - 仅当需要取消 [#n*] 误报，或用户明确要求保留某项时，将编号写入 keep。
 
     示例输入：
@@ -721,7 +722,7 @@ public struct AIProjection: Sendable {
         case .email: "邮箱"
         case .address: "地址"
         case .personName: "人名"
-        case .internalHost: "内网"
+        case .internalHost: "IP/主机"
         case .organization: "机构"
         case .face: "人脸"
         case .barcode: "二维码"

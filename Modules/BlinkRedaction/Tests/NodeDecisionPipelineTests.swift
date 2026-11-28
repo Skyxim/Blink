@@ -351,20 +351,22 @@ struct NodeDecisionPipelineTests {
         #expect(openAIQuestions.contains { $0.id == "F1" && $0.type == "predicate" })
         #expect(openAIQuestions.contains { $0.id == "N0" && $0.type == "choice" && ($0.options?.contains("keep") == true) })
 
-        // Mock OpenAI /v1/decisions 响应
+        // Mock OpenAI POST /v1/decisions 官方响应格式（answers 数组 + name + predicate probability + choice）
         let mockSession = Self.makeMockURLSession()
         let capturedOpenAIAuth = LockedBox<String?>(nil)
         let capturedOpenAIBody = LockedBox<Data?>(nil)
+        let capturedOpenAIURL = LockedBox<String?>(nil)
 
         DecisionsMockURLProtocol.setHandler(forHost: "openai-decisions.test") { request in
             capturedOpenAIAuth.set(request.value(forHTTPHeaderField: "Authorization"))
             capturedOpenAIBody.set(Self.readBody(from: request))
+            capturedOpenAIURL.set(request.url?.absoluteString)
             let json = """
             {
-              "decisions": [
-                {"id": "N0", "choice": "personName", "confidence": 0.91},
-                {"id": "F1", "answer": true, "confidence": 0.88},
-                {"id": "F2", "answer": false, "confidence": 0.92}
+              "answers": [
+                {"name": "N0", "type": "choice", "choice": "personName", "confidence": 0.91},
+                {"name": "F1", "type": "predicate", "probability": 0.88, "confidence": 0.88},
+                {"name": "F2", "type": "predicate", "probability": 0.08, "confidence": 0.92}
               ]
             }
             """
@@ -402,25 +404,30 @@ struct NodeDecisionPipelineTests {
         }
 
         #expect(capturedOpenAIAuth.get() == "Bearer test-secret-placeholder")
+        #expect(capturedOpenAIURL.get() == "https://openai-decisions.test/v1/decisions")
         let openAIBodyStr = String(decoding: capturedOpenAIBody.get() ?? Data(), as: UTF8.self)
-        #expect(openAIBodyStr.contains("input_image"))
+        #expect(openAIBodyStr.contains("\"image_url\""))
+        #expect(openAIBodyStr.contains("\"instructions\""))
+        #expect(openAIBodyStr.contains("\"choices\""))
         #expect(openAIBodyStr.contains("gpt-6-luna"))
         #expect(openAIDecisions.contains { $0.nodeID == CandidateNodeID("N0") && $0.category == .personName && $0.confidence > 0.9 })
         #expect(openAIDecisions.contains { $0.nodeID == CandidateNodeID("F1") && $0.action == .redact && $0.category == .face })
         #expect(openAIDecisions.contains { $0.nodeID == CandidateNodeID("F2") && $0.action == .keep && $0.category == .face })
 
-        // Mock Gemini gemini-decision-1 响应（验证密钥通过 x-goog-api-key 请求头传递，严禁出现在 URL 中）
+        // Mock Gemini POST /v1beta/decisions 官方响应格式（answers 字典 + noul / choice + x-goog-api-key 请求头）
         let capturedGeminiHeader = LockedBox<String?>(nil)
         let capturedGeminiURL = LockedBox<String?>(nil)
+        let capturedGeminiBody = LockedBox<Data?>(nil)
         DecisionsMockURLProtocol.setHandler(forHost: "gemini-decisions.test") { request in
             capturedGeminiHeader.set(request.value(forHTTPHeaderField: "x-goog-api-key"))
             capturedGeminiURL.set(request.url?.absoluteString)
+            capturedGeminiBody.set(Self.readBody(from: request))
             let json = """
             {
-              "results": [
-                {"id": "N0", "answer": "personName", "probability": 0.52},
-                {"id": "F1", "answer": true, "probability": 0.96}
-              ]
+              "answers": {
+                "N0": {"type": "choice", "choice": "personName", "confidence": 0.52},
+                "F1": {"type": "noul", "probability": 0.96, "confidence": 0.96}
+              }
             }
             """
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
@@ -455,9 +462,40 @@ struct NodeDecisionPipelineTests {
 
         #expect(capturedGeminiHeader.get() == "test-secret-placeholder")
         #expect(capturedGeminiURL.get()?.contains("test-secret-placeholder") == false)
-        #expect(capturedGeminiURL.get()?.contains("/models/gemini-decision-1:decide") == true)
+        #expect(capturedGeminiURL.get() == "https://gemini-decisions.test/v1beta/decisions")
+        let geminiBodyStr = String(decoding: capturedGeminiBody.get() ?? Data(), as: UTF8.self)
+        #expect(geminiBodyStr.contains("\"model\":\"gemini-decision-1\""))
+        #expect(geminiBodyStr.contains("\"noul\""))
+        #expect(geminiBodyStr.contains("\"criteria\""))
+        #expect(geminiBodyStr.contains("\"inline_data\""))
         #expect(geminiDecisions.count == 2)
-        #expect(geminiDecisions[0].confidence == 0.52)
+        #expect(geminiDecisions.first(where: { $0.nodeID == CandidateNodeID("N0") })?.confidence == 0.52)
+        #expect(geminiDecisions.first(where: { $0.nodeID == CandidateNodeID("F1") })?.action == .redact)
+
+        // 同时校验基于 AIProjection 的新版 slot 决策解析（S1/S2 -> ParsedDecisionEnvelope）
+        let textGraph = ScreenTextGraphBuilder.build(
+            ocrLines: lines,
+            visualDetections: visuals,
+            imageSize: CGSize(width: 800, height: 400),
+            cropRect: cropRect
+        )
+        let ruleProjection = RuleProjection.analyze(graph: textGraph, ocrLines: lines, config: .default)
+        let aiProjection = AIProjection.build(graph: textGraph, ruleResult: ruleProjection, ocrLines: lines, visualDetections: visuals)
+        let slotIDs = aiProjection.slotsByID.keys.sorted()
+        if let firstTextSlotID = slotIDs.first(where: { aiProjection.slotsByID[$0]?.isVisual == false }) {
+            let projJSON = """
+            {
+              "answers": {
+                "S\(firstTextSlotID)": {"type": "choice", "answer": "financial", "probability": 0.93, "confidence": 0.93}
+              }
+            }
+            """
+            let parsedEnv = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+                data: Data(projJSON.utf8),
+                projection: aiProjection
+            )
+            #expect(parsedEnv.slotHits.contains { $0.slotID == firstTextSlotID && $0.category == .financial })
+        }
     }
 
     // MARK: - 7. SemanticEngineRouter 隐私红线（.auto 绝不路由云端 Decisions API）

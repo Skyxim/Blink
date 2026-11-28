@@ -1045,11 +1045,7 @@ private struct RedactionRulesSettingsPage: View {
     @State private var hoveredRuleID: UUID?
 
     private var enabledFastDetectorCount: Int {
-        let f = settingsStore.settings.fastRedaction
-        return [
-            f.face, f.barcode, f.phone, f.email, f.idNumber,
-            f.bankCard, f.ipAddress, f.credential, f.naturalLanguageNER,
-        ].filter { $0 }.count
+        settingsStore.settings.fastRedaction.enabledCount
     }
 
     private var regexValidationError: String? {
@@ -1079,7 +1075,7 @@ private struct RedactionRulesSettingsPage: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("已启用 \(enabledFastDetectorCount)/9 项本地快速通道检测 · 离线毫秒级响应")
+                        Text("已启用 \(enabledFastDetectorCount)/\(FastRedactionPreferences.totalDetectorCount) 项本地检测 · 离线毫秒级响应")
                             .font(.system(size: 13, weight: .semibold))
                         Text(
                             settingsStore.settings.unifyRedactionStyle
@@ -1101,9 +1097,24 @@ private struct RedactionRulesSettingsPage: View {
                 .padding(.vertical, 13)
             }
 
-            // 卡片 1：9 项快速通道检测开关（含 NLTagger 离线命名实体识别）
-            SettingsCard(title: "快速通道检测开关（视觉 + 规则 + 离线实体识别）") {
+            // 卡片 1：网络与开发（公网 / 内网 IP 独立分离 + MAC / URL / 凭证）
+            SettingsCard(title: "网络与开发") {
                 VStack(spacing: 0) {
+                    fastDetailedToggleRow(
+                        title: "公网 IP 地址",
+                        subtitle: "仅打码可公网路由的 IPv4 / IPv6，自动豁免回环、子网掩码与常见公共 DNS",
+                        symbol: "globe",
+                        keyPath: \.publicIP
+                    )
+                    SettingsRowDivider()
+                    fastDetailedToggleRow(
+                        title: "内网 / 私有 IP 地址",
+                        subtitle: "10.x / 172.16–31.x / 192.168.x / 100.64.x / ULA 与链路本地地址（默认关闭）",
+                        symbol: "network",
+                        keyPath: \.privateIP
+                    )
+                    SettingsRowDivider()
+
                     LazyVGrid(
                         columns: [
                             GridItem(.flexible(), spacing: 16),
@@ -1112,50 +1123,70 @@ private struct RedactionRulesSettingsPage: View {
                         alignment: .leading,
                         spacing: 4
                     ) {
-                        fastToggleRow(title: "人脸", symbol: "person.crop.circle", keyPath: \.face)
-                        fastToggleRow(title: "二维码与条码", symbol: "qrcode", keyPath: \.barcode)
-                        fastToggleRow(title: "手机号", symbol: "phone", keyPath: \.phone)
-                        fastToggleRow(title: "电子邮箱", symbol: "envelope", keyPath: \.email)
-                        fastToggleRow(title: "身份证号", symbol: "person.badge.shield.checkmark", keyPath: \.idNumber)
-                        fastToggleRow(title: "银行卡号", symbol: "creditcard", keyPath: \.bankCard)
-                        fastToggleRow(title: "IP 地址", symbol: "network", keyPath: \.ipAddress)
                         fastToggleRow(title: "API Key 与凭证", symbol: "key.fill", keyPath: \.credential)
+                        fastToggleRow(title: "MAC 地址", symbol: "cpu", keyPath: \.macAddress)
+                        fastToggleRow(title: "网址与链接", symbol: "link", keyPath: \.url)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+            }
+
+            // 卡片 2：个人身份与联系（独立开关，含离线实体识别）
+            SettingsCard(title: "个人身份与联系") {
+                VStack(alignment: .leading, spacing: 0) {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 16),
+                            GridItem(.flexible(), spacing: 16),
+                        ],
+                        alignment: .leading,
+                        spacing: 4
+                    ) {
+                        fastToggleRow(title: "手机号与固定电话", symbol: "phone", keyPath: \.phone)
+                        fastToggleRow(title: "电子邮箱", symbol: "envelope", keyPath: \.email)
+                        fastToggleRow(title: "身份证与证件号", symbol: "person.badge.shield.checkmark", keyPath: \.idNumber)
+                        fastToggleRow(title: "人名", symbol: "person.text.rectangle", keyPath: \.personName)
+                        fastToggleRow(title: "详细地址", symbol: "mappin.and.ellipse", keyPath: \.address)
+                        fastToggleRow(title: "组织与公司名", symbol: "building.2", keyPath: \.organization)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
 
                     SettingsRowDivider()
 
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Image(systemName: "text.magnifyingglass")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 12))
                             .foregroundStyle(Color(nsColor: BlinkColor.aiIndigo))
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("自然语言命名实体识别（人名 / 机构 / 地名）")
-                                    .font(.system(size: 13))
-                                SettingsStatusPill(title: "国行离线可用", tint: Color(nsColor: BlinkColor.infoCalm))
-                            }
-                            Text("基于 macOS 内置 NLTagger，不依赖 Apple Intelligence，零延迟本地识别常见实体")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { settingsStore.settings.fastRedaction.naturalLanguageNER },
-                                set: { value in settingsStore.update { $0.fastRedaction.naturalLanguageNER = value } }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        Text("人名、详细地址与组织识别采用本机空间图与 macOS 内置 NLTagger，国行离线可用；自动保留孤立国家/省/城市与知名公共品牌")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 10)
                 }
+            }
+
+            // 卡片 3：财务、日常与视觉图像
+            SettingsCard(title: "财务、日常与视觉") {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 16),
+                        GridItem(.flexible(), spacing: 16),
+                    ],
+                    alignment: .leading,
+                    spacing: 4
+                ) {
+                    fastToggleRow(title: "银行卡号", symbol: "creditcard", keyPath: \.bankCard)
+                    fastToggleRow(title: "薪资与账户金额", symbol: "yensign.circle", keyPath: \.financialAmount)
+                    fastToggleRow(title: "车牌号", symbol: "car", keyPath: \.licensePlate)
+                    fastToggleRow(title: "人脸", symbol: "person.crop.circle", keyPath: \.face)
+                    fastToggleRow(title: "二维码与条码", symbol: "qrcode", keyPath: \.barcode)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
 
             // 卡片 2：自定义敏感词与正则
@@ -1270,6 +1301,41 @@ private struct RedactionRulesSettingsPage: View {
                 }
             }
         }
+    }
+
+    private func fastDetailedToggleRow(
+        title: String,
+        subtitle: String,
+        symbol: String,
+        keyPath: WritableKeyPath<FastRedactionPreferences, Bool>
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { settingsStore.settings.fastRedaction[keyPath: keyPath] },
+                    set: { value in settingsStore.update { $0.fastRedaction[keyPath: keyPath] = value } }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func fastToggleRow(

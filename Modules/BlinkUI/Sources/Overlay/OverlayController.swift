@@ -1282,21 +1282,31 @@ public final class OverlayController {
                     autoDismissAfter: 2.8
                 )
             } else if fastCount > 0 {
-                let fastSummary = Self.formatCategorySummary(from: fastSuggestions)
-                let fastDetail = fastSummary.isEmpty ? "快速通道" : "\(fastSummary) · 快速通道"
-                toolbarPanel.showStatus(
-                    "已打码 \(fastCount) 处（\(fastDetail)）",
-                    isProgress: false,
-                    tone: .neutral,
-                    autoDismissAfter: 2.8
-                )
+                if case .deviceNotEligible = degradeReason {
+                    let fastSummary = Self.formatCategorySummary(from: fastSuggestions)
+                    let fastDetail = fastSummary.isEmpty ? "快速通道" : "\(fastSummary) · 快速通道"
+                    toolbarPanel.showStatus(
+                        "已打码 \(fastCount) 处（\(fastDetail)）",
+                        isProgress: false,
+                        tone: .neutral,
+                        autoDismissAfter: 2.8
+                    )
+                } else {
+                    // AI 通道发生真实降级/报错时绝不静默吞错，明确提示用户原因并保留快速通道结果。
+                    toolbarPanel.showStatus(
+                        "\(degradeReason.shortMessage)（已保留 \(fastCount) 处快速打码）",
+                        isProgress: false,
+                        tone: .warning,
+                        autoDismissAfter: 4.0
+                    )
+                }
             } else {
                 let tone: FloatingToolbarPanel.StatusTone = (degradeReason == .deviceNotEligible) ? .neutral : .warning
                 toolbarPanel.showStatus(
                     degradeReason.shortMessage,
                     isProgress: false,
                     tone: tone,
-                    autoDismissAfter: 3.2
+                    autoDismissAfter: 3.6
                 )
             }
         } else if skippedLinesCount > 0 {

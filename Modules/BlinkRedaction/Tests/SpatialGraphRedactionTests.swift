@@ -211,7 +211,7 @@ struct SpatialGraphRedactionTests {
         let lines = [
             OCRLine(index: 0, text: "git commit e3b0c44298fc1c149afbf4c8996fb92427ae41e4", bounds: PixelRect(x: 40, y: 40, width: 580, height: 20)),
             OCRLine(index: 1, text: "trace_id: 550e8400-e29b-41d4-a716-446655440000", bounds: PixelRect(x: 40, y: 74, width: 520, height: 20)),
-            OCRLine(index: 2, text: "IP地址: 10.0.0.8", bounds: PixelRect(x: 40, y: 108, width: 220, height: 20)),
+            OCRLine(index: 2, text: "公网IP: 47.98.123.45  内网IP: 10.0.0.8", bounds: PixelRect(x: 40, y: 108, width: 380, height: 20)),
             OCRLine(index: 3, text: "localhost: 127.0.0.1  dns: 8.8.8.8", bounds: PixelRect(x: 40, y: 142, width: 340, height: 20)),
             OCRLine(index: 4, text: "邮件主题: 周报汇总", bounds: PixelRect(x: 40, y: 176, width: 220, height: 20)),
             OCRLine(index: 5, text: "手机型号: iPhone 16 Pro", bounds: PixelRect(x: 40, y: 210, width: 240, height: 20)),
@@ -224,14 +224,14 @@ struct SpatialGraphRedactionTests {
         let enabledMatches = ruleResult.fastRuleMatches.filter(\.isEnabled)
         let enabledTexts = enabledMatches.map(\.matchedText)
 
-        // 唯一应自动启用的只有真实内网 IP 10.0.0.8，且类别必须是 .internalHost 而非 .address！
-        let ipHit = enabledMatches.first { $0.matchedText == "10.0.0.8" }
+        // 默认配置下仅自动启用公网 IP 47.98.123.45，且类别为 .internalHost；内网 IP 10.0.0.8 默认不打码。
+        let ipHit = enabledMatches.first { $0.matchedText == "47.98.123.45" }
         #expect(ipHit?.category == .internalHost)
 
         let forbidden = [
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4",
             "550e8400-e29b-41d4-a716-446655440000",
-            "127.0.0.1", "8.8.8.8",
+            "10.0.0.8", "127.0.0.1", "8.8.8.8",
             "周报汇总", "iPhone 16 Pro", "4111111111111111",
             "未填写", "面议",
             "Apple", "GitHub", "OpenAI", "California", "United States",
@@ -239,6 +239,72 @@ struct SpatialGraphRedactionTests {
         for safe in forbidden {
             #expect(!enabledTexts.contains(safe), "false positive on \(safe)")
         }
+
+        // 手动开启内网 IP 开关后，10.0.0.8 立即被识别且 127.0.0.1 / 8.8.8.8 仍保持豁免。
+        var withPrivateIP = RedactionConfig.default
+        withPrivateIP.detectPrivateIPAddresses = true
+        let privateResult = RuleProjection.analyze(graph: graph, ocrLines: lines, config: withPrivateIP)
+        let privateEnabled = privateResult.fastRuleMatches.filter(\.isEnabled).map(\.matchedText)
+        #expect(privateEnabled.contains("47.98.123.45"))
+        #expect(privateEnabled.contains("10.0.0.8"))
+        #expect(!privateEnabled.contains("127.0.0.1"))
+        #expect(!privateEnabled.contains("8.8.8.8"))
+    }
+
+    @Test("独立类型开关隔离：人名/详细地址/薪资金额/内网 IP 互不干扰且 AI 校验同样遵守 IP 开关")
+    func granularTypeTogglesAndVerifierIPGuard() {
+        let lines = [
+            OCRLine(index: 0, text: "姓名: 张三", bounds: PixelRect(x: 40, y: 60, width: 160, height: 20)),
+            OCRLine(index: 1, text: "收货地址: 深圳市南山区科苑路 15 号", bounds: PixelRect(x: 40, y: 92, width: 320, height: 20)),
+            OCRLine(index: 2, text: "月薪: ¥32,000", bounds: PixelRect(x: 40, y: 124, width: 180, height: 20)),
+            OCRLine(index: 3, text: "内网节点: 192.168.10.5", bounds: PixelRect(x: 40, y: 156, width: 240, height: 20)),
+        ]
+        let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: fullSize, cropRect: clipRect)
+
+        // 关闭「详细地址」与「薪资与账户金额」，保持「人名」开启
+        var config = RedactionConfig.default
+        config.detectAddresses = false
+        config.detectFinancialAmounts = false
+        let ruleResult = RuleProjection.analyze(graph: graph, ocrLines: lines, config: config)
+        let enabledTexts = ruleResult.fastRuleMatches.filter(\.isEnabled).map(\.matchedText)
+        #expect(enabledTexts.contains("张三"))
+        #expect(!enabledTexts.contains(where: { $0.contains("科苑路") }))
+        #expect(!enabledTexts.contains("¥32,000"))
+        #expect(!enabledTexts.contains("192.168.10.5"))
+
+        // 验证 DecisionVerifier 同样拦截 AI 对内网 IP 的越权打码（当 detectPrivateIPAddresses == false）
+        let projection = AIProjection.build(graph: graph, ruleResult: ruleResult, ocrLines: lines, visualDetections: [])
+        let lanSlot = projection.slotsByID.values.first { $0.maskedDisplayText.contains("192.168.10.5") }
+        #expect(lanSlot != nil)
+        let aiEnvelope = ParsedDecisionEnvelope(
+            slotHits: [.init(slotID: lanSlot!.slotID, category: .internalHost)],
+            parsedLayer: 1
+        )
+        let verifiedBlocked = DecisionVerifier.verify(
+            envelope: aiEnvelope,
+            projection: projection,
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            engineID: .openAICompatible,
+            config: config,
+            clipRect: clipRect
+        )
+        #expect(verifiedBlocked.suggestions.isEmpty)
+
+        // 开启 detectPrivateIPAddresses 后允许通过
+        config.detectPrivateIPAddresses = true
+        let verifiedAllowed = DecisionVerifier.verify(
+            envelope: aiEnvelope,
+            projection: projection,
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            engineID: .openAICompatible,
+            config: config,
+            clipRect: clipRect
+        )
+        #expect(verifiedAllowed.suggestions.count == 1)
     }
 
     // MARK: - 场景 18 & 19：五层容错回查、邻域漂移修复、AI keep 纠偏与同屏实体传播

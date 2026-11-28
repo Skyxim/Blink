@@ -304,26 +304,50 @@ public struct EmbeddedModelConfig: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// 快速通道（视觉检测与结构化规则）各检测项的独立开关配置。
+/// 快速通道（视觉、结构化规则与本地实体识别）各检测项的独立开关配置。
 public struct FastRedactionPreferences: Sendable, Codable, Equatable, Hashable {
+    /// 全部独立检测项总数。
+    public static let totalDetectorCount: Int = 16
+
+    // MARK: 视觉图像
     /// 人脸检测开关。
     public var face: Bool
     /// 二维码与条码检测开关。
     public var barcode: Bool
-    /// 手机号规则开关。
+
+    // MARK: 个人身份与联系
+    /// 手机号与固定电话规则开关。
     public var phone: Bool
     /// 邮箱规则开关。
     public var email: Bool
-    /// 身份证号规则开关。
+    /// 身份证与证件号规则开关。
     public var idNumber: Bool
+    /// 人名识别开关（字段锚定 + 本地实体识别）。
+    public var personName: Bool
+    /// 详细住址识别开关（街道门牌住址，自动保留孤立国家/省/城市）。
+    public var address: Bool
+    /// 组织与公司名识别开关（自动保留知名公共品牌）。
+    public var organization: Bool
+
+    // MARK: 财务与日常
     /// 银行卡号规则开关。
     public var bankCard: Bool
-    /// IP 地址（IPv4 / IPv6）规则开关。
-    public var ipAddress: Bool
+    /// 薪资与账户金额字段开关。
+    public var financialAmount: Bool
+    /// 中国大陆车牌号规则开关。
+    public var licensePlate: Bool
+
+    // MARK: 网络与开发
+    /// 公网 IP（IPv4 / IPv6）规则开关（默认开启，自动豁免回环、子网掩码与常见公共 DNS）。
+    public var publicIP: Bool
+    /// 内网 / 私有 IP（RFC 1918 / CGNAT / ULA / 链路本地等）规则开关（默认关闭）。
+    public var privateIP: Bool
+    /// 网卡 MAC 地址规则开关（默认关闭）。
+    public var macAddress: Bool
+    /// 网址与链接（HTTP/HTTPS）规则开关（默认关闭）。
+    public var url: Bool
     /// API Key / Token 等凭证规则开关。
     public var credential: Bool
-    /// macOS 内置 NaturalLanguage 命名实体识别（人名、组织、地名）开关。
-    public var naturalLanguageNER: Bool
 
     public init(
         face: Bool = true,
@@ -331,23 +355,52 @@ public struct FastRedactionPreferences: Sendable, Codable, Equatable, Hashable {
         phone: Bool = true,
         email: Bool = true,
         idNumber: Bool = true,
+        personName: Bool = true,
+        address: Bool = true,
+        organization: Bool = true,
         bankCard: Bool = true,
-        ipAddress: Bool = true,
-        credential: Bool = true,
-        naturalLanguageNER: Bool = true
+        financialAmount: Bool = true,
+        licensePlate: Bool = true,
+        publicIP: Bool = true,
+        privateIP: Bool = false,
+        macAddress: Bool = false,
+        url: Bool = false,
+        credential: Bool = true
     ) {
         self.face = face
         self.barcode = barcode
         self.phone = phone
         self.email = email
         self.idNumber = idNumber
+        self.personName = personName
+        self.address = address
+        self.organization = organization
         self.bankCard = bankCard
-        self.ipAddress = ipAddress
+        self.financialAmount = financialAmount
+        self.licensePlate = licensePlate
+        self.publicIP = publicIP
+        self.privateIP = privateIP
+        self.macAddress = macAddress
+        self.url = url
         self.credential = credential
-        self.naturalLanguageNER = naturalLanguageNER
     }
 
     public static let `default` = FastRedactionPreferences()
+
+    /// 当前已启用的检测项数量。
+    public var enabledCount: Int {
+        [
+            face, barcode,
+            phone, email, idNumber, personName, address, organization,
+            bankCard, financialAmount, licensePlate,
+            publicIP, privateIP, macAddress, url, credential,
+        ].filter { $0 }.count
+    }
+
+    /// 是否至少启用了一项基于本地自然语言实体的类别（人名、详细地址或组织）。
+    public var hasAnyEntityDetectionEnabled: Bool {
+        personName || address || organization
+    }
 
     private enum CodingKeys: String, CodingKey {
         case face
@@ -355,9 +408,19 @@ public struct FastRedactionPreferences: Sendable, Codable, Equatable, Hashable {
         case phone
         case email
         case idNumber
+        case personName
+        case address
+        case organization
         case bankCard
-        case ipAddress
+        case financialAmount
+        case licensePlate
+        case publicIP
+        case privateIP
+        case macAddress
+        case url
         case credential
+        // 兼容旧版配置键（仅用于反序列化迁移）
+        case ipAddress
         case naturalLanguageNER
     }
 
@@ -368,10 +431,42 @@ public struct FastRedactionPreferences: Sendable, Codable, Equatable, Hashable {
         phone = try container.decodeIfPresent(Bool.self, forKey: .phone) ?? true
         email = try container.decodeIfPresent(Bool.self, forKey: .email) ?? true
         idNumber = try container.decodeIfPresent(Bool.self, forKey: .idNumber) ?? true
+
+        let legacyNER = try container.decodeIfPresent(Bool.self, forKey: .naturalLanguageNER)
+        personName = try container.decodeIfPresent(Bool.self, forKey: .personName) ?? legacyNER ?? true
+        address = try container.decodeIfPresent(Bool.self, forKey: .address) ?? legacyNER ?? true
+        organization = try container.decodeIfPresent(Bool.self, forKey: .organization) ?? legacyNER ?? true
+
         bankCard = try container.decodeIfPresent(Bool.self, forKey: .bankCard) ?? true
-        ipAddress = try container.decodeIfPresent(Bool.self, forKey: .ipAddress) ?? true
+        financialAmount = try container.decodeIfPresent(Bool.self, forKey: .financialAmount) ?? true
+        licensePlate = try container.decodeIfPresent(Bool.self, forKey: .licensePlate) ?? true
+
+        let legacyIP = try container.decodeIfPresent(Bool.self, forKey: .ipAddress)
+        publicIP = try container.decodeIfPresent(Bool.self, forKey: .publicIP) ?? legacyIP ?? true
+        privateIP = try container.decodeIfPresent(Bool.self, forKey: .privateIP) ?? false
+        macAddress = try container.decodeIfPresent(Bool.self, forKey: .macAddress) ?? false
+        url = try container.decodeIfPresent(Bool.self, forKey: .url) ?? false
         credential = try container.decodeIfPresent(Bool.self, forKey: .credential) ?? true
-        naturalLanguageNER = try container.decodeIfPresent(Bool.self, forKey: .naturalLanguageNER) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(face, forKey: .face)
+        try container.encode(barcode, forKey: .barcode)
+        try container.encode(phone, forKey: .phone)
+        try container.encode(email, forKey: .email)
+        try container.encode(idNumber, forKey: .idNumber)
+        try container.encode(personName, forKey: .personName)
+        try container.encode(address, forKey: .address)
+        try container.encode(organization, forKey: .organization)
+        try container.encode(bankCard, forKey: .bankCard)
+        try container.encode(financialAmount, forKey: .financialAmount)
+        try container.encode(licensePlate, forKey: .licensePlate)
+        try container.encode(publicIP, forKey: .publicIP)
+        try container.encode(privateIP, forKey: .privateIP)
+        try container.encode(macAddress, forKey: .macAddress)
+        try container.encode(url, forKey: .url)
+        try container.encode(credential, forKey: .credential)
     }
 }
 

@@ -77,7 +77,7 @@ public enum DecisionLabelSynthesizer {
         case .idNumber: "证件号"
         case .financial: "财务金额"
         case .credential: "凭证密钥"
-        case .internalHost: "内网主机"
+        case .internalHost: "IP/主机"
         case .organization: "组织机构"
         case .custom: "敏感信息"
         }

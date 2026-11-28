@@ -157,16 +157,28 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
     public var detectPhones: Bool
     public var detectEmails: Bool
     public var detectIDNumbers: Bool
+    public var detectPersonNames: Bool
+    public var detectAddresses: Bool
+    public var detectOrganizations: Bool
     public var detectBankCards: Bool
-    public var detectIPAddresses: Bool
+    public var detectFinancialAmounts: Bool
+    public var detectLicensePlates: Bool
+    /// 公网 IPv4 / IPv6 检测开关（默认开启）。
+    public var detectPublicIPAddresses: Bool
+    /// 内网 / 私有 IPv4 / IPv6 检测开关（默认关闭）。
+    public var detectPrivateIPAddresses: Bool
+    /// 网卡 MAC 地址检测开关（默认关闭）。
+    public var detectMACAddresses: Bool
+    /// 网址与链接（HTTP/HTTPS）检测开关（默认关闭）。
+    public var detectURLs: Bool
     public var detectCredentials: Bool
-    /// 低敏 IP 地址建议默认是否启用。
+    /// IP 地址建议默认是否启用。
     public var enableIPByDefault: Bool
     /// 用户自定义敏感关键词（大小写与全半角不敏感）。
     public var customKeywords: [String]
     /// 用户自定义正则表达式列表（非法正则安全忽略并上报降级事件）。
     public var customRegexPatterns: [String]
-    /// 是否启用 macOS 内置 NaturalLanguage 命名实体识别（人名、组织、地名）。
+    /// 是否启用 macOS 内置 NaturalLanguage 命名实体识别（与人名/地址/组织开关协同工作）。
     public var enableNaturalLanguageNER: Bool
     /// 是否启用本地语义大模型通道。
     public var enableSemanticAI: Bool
@@ -185,14 +197,27 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
     /// 本次请求的云端 Decisions API 配置覆盖。
     public var decisionsAPI: DecisionsAPIConfig?
 
+    /// 是否至少开启了公网或内网 IP 检测之一。
+    public var detectAnyIPAddress: Bool {
+        detectPublicIPAddresses || detectPrivateIPAddresses
+    }
+
     public init(
         detectFaces: Bool = true,
         detectBarcodes: Bool = true,
         detectPhones: Bool = true,
         detectEmails: Bool = true,
         detectIDNumbers: Bool = true,
+        detectPersonNames: Bool = true,
+        detectAddresses: Bool = true,
+        detectOrganizations: Bool = true,
         detectBankCards: Bool = true,
-        detectIPAddresses: Bool = true,
+        detectFinancialAmounts: Bool = true,
+        detectLicensePlates: Bool = true,
+        detectPublicIPAddresses: Bool = true,
+        detectPrivateIPAddresses: Bool = false,
+        detectMACAddresses: Bool = false,
+        detectURLs: Bool = false,
         detectCredentials: Bool = true,
         enableIPByDefault: Bool = true,
         customKeywords: [String] = [],
@@ -212,8 +237,16 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         self.detectPhones = detectPhones
         self.detectEmails = detectEmails
         self.detectIDNumbers = detectIDNumbers
+        self.detectPersonNames = detectPersonNames
+        self.detectAddresses = detectAddresses
+        self.detectOrganizations = detectOrganizations
         self.detectBankCards = detectBankCards
-        self.detectIPAddresses = detectIPAddresses
+        self.detectFinancialAmounts = detectFinancialAmounts
+        self.detectLicensePlates = detectLicensePlates
+        self.detectPublicIPAddresses = detectPublicIPAddresses
+        self.detectPrivateIPAddresses = detectPrivateIPAddresses
+        self.detectMACAddresses = detectMACAddresses
+        self.detectURLs = detectURLs
         self.detectCredentials = detectCredentials
         self.enableIPByDefault = enableIPByDefault
         self.customKeywords = customKeywords
@@ -251,19 +284,28 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         let enabledRules = settings.customRules.filter(\.isEnabled)
         let keywords = enabledRules.filter { $0.kind == .keyword }.map(\.pattern)
         let regexes = enabledRules.filter { $0.kind == .regex }.map(\.pattern)
+        let fast = settings.fastRedaction
         self.init(
-            detectFaces: settings.fastRedaction.face,
-            detectBarcodes: settings.fastRedaction.barcode,
-            detectPhones: settings.fastRedaction.phone,
-            detectEmails: settings.fastRedaction.email,
-            detectIDNumbers: settings.fastRedaction.idNumber,
-            detectBankCards: settings.fastRedaction.bankCard,
-            detectIPAddresses: settings.fastRedaction.ipAddress,
-            detectCredentials: settings.fastRedaction.credential,
+            detectFaces: fast.face,
+            detectBarcodes: fast.barcode,
+            detectPhones: fast.phone,
+            detectEmails: fast.email,
+            detectIDNumbers: fast.idNumber,
+            detectPersonNames: fast.personName,
+            detectAddresses: fast.address,
+            detectOrganizations: fast.organization,
+            detectBankCards: fast.bankCard,
+            detectFinancialAmounts: fast.financialAmount,
+            detectLicensePlates: fast.licensePlate,
+            detectPublicIPAddresses: fast.publicIP,
+            detectPrivateIPAddresses: fast.privateIP,
+            detectMACAddresses: fast.macAddress,
+            detectURLs: fast.url,
+            detectCredentials: fast.credential,
             enableIPByDefault: true,
             customKeywords: keywords,
             customRegexPatterns: regexes,
-            enableNaturalLanguageNER: settings.fastRedaction.naturalLanguageNER,
+            enableNaturalLanguageNER: fast.hasAnyEntityDetectionEnabled,
             enableSemanticAI: settings.aiRedactionEnabled,
             ocrLanguages: ocrLanguages,
             defaultTextRedactionStyle: settings.defaultRedactionStyle,
@@ -281,8 +323,16 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         case detectPhones
         case detectEmails
         case detectIDNumbers
+        case detectPersonNames
+        case detectAddresses
+        case detectOrganizations
         case detectBankCards
-        case detectIPAddresses
+        case detectFinancialAmounts
+        case detectLicensePlates
+        case detectPublicIPAddresses
+        case detectPrivateIPAddresses
+        case detectMACAddresses
+        case detectURLs
         case detectCredentials
         case enableIPByDefault
         case customKeywords
@@ -296,6 +346,8 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         case openAICompatible
         case embeddedModel
         case decisionsAPI
+        // 兼容旧键
+        case detectIPAddresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -305,13 +357,23 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         detectPhones = try container.decodeIfPresent(Bool.self, forKey: .detectPhones) ?? true
         detectEmails = try container.decodeIfPresent(Bool.self, forKey: .detectEmails) ?? true
         detectIDNumbers = try container.decodeIfPresent(Bool.self, forKey: .detectIDNumbers) ?? true
+        let legacyNER = try container.decodeIfPresent(Bool.self, forKey: .enableNaturalLanguageNER) ?? true
+        detectPersonNames = try container.decodeIfPresent(Bool.self, forKey: .detectPersonNames) ?? legacyNER
+        detectAddresses = try container.decodeIfPresent(Bool.self, forKey: .detectAddresses) ?? legacyNER
+        detectOrganizations = try container.decodeIfPresent(Bool.self, forKey: .detectOrganizations) ?? legacyNER
         detectBankCards = try container.decodeIfPresent(Bool.self, forKey: .detectBankCards) ?? true
-        detectIPAddresses = try container.decodeIfPresent(Bool.self, forKey: .detectIPAddresses) ?? true
+        detectFinancialAmounts = try container.decodeIfPresent(Bool.self, forKey: .detectFinancialAmounts) ?? true
+        detectLicensePlates = try container.decodeIfPresent(Bool.self, forKey: .detectLicensePlates) ?? true
+        let legacyIP = try container.decodeIfPresent(Bool.self, forKey: .detectIPAddresses)
+        detectPublicIPAddresses = try container.decodeIfPresent(Bool.self, forKey: .detectPublicIPAddresses) ?? legacyIP ?? true
+        detectPrivateIPAddresses = try container.decodeIfPresent(Bool.self, forKey: .detectPrivateIPAddresses) ?? false
+        detectMACAddresses = try container.decodeIfPresent(Bool.self, forKey: .detectMACAddresses) ?? false
+        detectURLs = try container.decodeIfPresent(Bool.self, forKey: .detectURLs) ?? false
         detectCredentials = try container.decodeIfPresent(Bool.self, forKey: .detectCredentials) ?? true
         enableIPByDefault = try container.decodeIfPresent(Bool.self, forKey: .enableIPByDefault) ?? true
         customKeywords = try container.decodeIfPresent([String].self, forKey: .customKeywords) ?? []
         customRegexPatterns = try container.decodeIfPresent([String].self, forKey: .customRegexPatterns) ?? []
-        enableNaturalLanguageNER = try container.decodeIfPresent(Bool.self, forKey: .enableNaturalLanguageNER) ?? true
+        enableNaturalLanguageNER = legacyNER
         enableSemanticAI = try container.decodeIfPresent(Bool.self, forKey: .enableSemanticAI) ?? true
         ocrLanguages = try container.decodeIfPresent([String].self, forKey: .ocrLanguages) ?? ["zh-Hans", "zh-Hant", "en-US"]
         defaultTextRedactionStyle = try container.decodeIfPresent(RedactionStyle.self, forKey: .defaultTextRedactionStyle) ?? .pixelate
@@ -320,6 +382,38 @@ public struct RedactionConfig: Sendable, Hashable, Codable {
         openAICompatible = try container.decodeIfPresent(OpenAICompatibleConfig.self, forKey: .openAICompatible)
         embeddedModel = try container.decodeIfPresent(EmbeddedModelConfig.self, forKey: .embeddedModel)
         decisionsAPI = try container.decodeIfPresent(DecisionsAPIConfig.self, forKey: .decisionsAPI)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(detectFaces, forKey: .detectFaces)
+        try container.encode(detectBarcodes, forKey: .detectBarcodes)
+        try container.encode(detectPhones, forKey: .detectPhones)
+        try container.encode(detectEmails, forKey: .detectEmails)
+        try container.encode(detectIDNumbers, forKey: .detectIDNumbers)
+        try container.encode(detectPersonNames, forKey: .detectPersonNames)
+        try container.encode(detectAddresses, forKey: .detectAddresses)
+        try container.encode(detectOrganizations, forKey: .detectOrganizations)
+        try container.encode(detectBankCards, forKey: .detectBankCards)
+        try container.encode(detectFinancialAmounts, forKey: .detectFinancialAmounts)
+        try container.encode(detectLicensePlates, forKey: .detectLicensePlates)
+        try container.encode(detectPublicIPAddresses, forKey: .detectPublicIPAddresses)
+        try container.encode(detectPrivateIPAddresses, forKey: .detectPrivateIPAddresses)
+        try container.encode(detectMACAddresses, forKey: .detectMACAddresses)
+        try container.encode(detectURLs, forKey: .detectURLs)
+        try container.encode(detectCredentials, forKey: .detectCredentials)
+        try container.encode(enableIPByDefault, forKey: .enableIPByDefault)
+        try container.encode(customKeywords, forKey: .customKeywords)
+        try container.encode(customRegexPatterns, forKey: .customRegexPatterns)
+        try container.encode(enableNaturalLanguageNER, forKey: .enableNaturalLanguageNER)
+        try container.encode(enableSemanticAI, forKey: .enableSemanticAI)
+        try container.encode(ocrLanguages, forKey: .ocrLanguages)
+        try container.encode(defaultTextRedactionStyle, forKey: .defaultTextRedactionStyle)
+        try container.encode(unifyRedactionStyle, forKey: .unifyRedactionStyle)
+        try container.encodeIfPresent(aiEnginePreference, forKey: .aiEnginePreference)
+        try container.encodeIfPresent(openAICompatible, forKey: .openAICompatible)
+        try container.encodeIfPresent(embeddedModel, forKey: .embeddedModel)
+        try container.encodeIfPresent(decisionsAPI, forKey: .decisionsAPI)
     }
 }
 
@@ -529,7 +623,12 @@ public enum DegradeReason: Sendable, Hashable, CustomStringConvertible {
             return "文字识别失败"
         case .customRegexInvalid:
             return "部分自定义正则无效，已忽略"
-        case .semanticError:
+        case let .semanticError(message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let compact = trimmed.count > 44 ? "\(trimmed.prefix(44))…" : trimmed
+                return "AI 降级：\(compact)"
+            }
             return "AI 分析降级，已保留当前结果"
         }
     }

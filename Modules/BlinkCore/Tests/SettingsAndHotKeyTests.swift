@@ -35,10 +35,17 @@ struct SettingsAndHotKeyTests {
                 phone: true,
                 email: true,
                 idNumber: true,
+                personName: false,
+                address: true,
+                organization: false,
                 bankCard: false,
-                ipAddress: false,
-                credential: true,
-                naturalLanguageNER: false
+                financialAmount: true,
+                licensePlate: false,
+                publicIP: false,
+                privateIP: true,
+                macAddress: true,
+                url: true,
+                credential: true
             ),
             customRules: [rule],
             aiEnginePreference: .openAICompatible,
@@ -70,8 +77,15 @@ struct SettingsAndHotKeyTests {
         #expect(decoded.pinHotKey == .defaultPin)
         #expect(decoded.defaultExportFormat == .png)
         #expect(decoded.fastRedaction == .default)
-        #expect(decoded.fastRedaction.ipAddress == true)
-        #expect(decoded.fastRedaction.naturalLanguageNER == true)
+        #expect(decoded.fastRedaction.publicIP == true)
+        #expect(decoded.fastRedaction.privateIP == false)
+        #expect(decoded.fastRedaction.macAddress == false)
+        #expect(decoded.fastRedaction.url == false)
+        #expect(decoded.fastRedaction.personName == true)
+        #expect(decoded.fastRedaction.address == true)
+        #expect(decoded.fastRedaction.organization == true)
+        #expect(decoded.fastRedaction.financialAmount == true)
+        #expect(decoded.fastRedaction.licensePlate == true)
         #expect(decoded.aiRedactionEnabled == true)
         #expect(decoded.aiEnginePreference == .auto)
         #expect(decoded.openAICompatible == .default)
@@ -89,13 +103,26 @@ struct SettingsAndHotKeyTests {
         #expect(AppSettings.default.autoFastRedactOnSelection == true)
         #expect(AppSettings.default.unifyRedactionStyle == true)
 
-        // 旧版 fastRedaction JSON 不含 naturalLanguageNER / 新字段时必须默认回退为 true。
-        let legacyFastJSON = Data(#"{"fastRedaction":{"face":false,"phone":true}}"#.utf8)
-        let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyFastJSON)
-        #expect(legacyDecoded.fastRedaction.face == false)
-        #expect(legacyDecoded.fastRedaction.naturalLanguageNER == true)
-        #expect(legacyDecoded.autoFastRedactOnSelection == true)
-        #expect(legacyDecoded.unifyRedactionStyle == true)
+        // 旧版 fastRedaction JSON 迁移校验：
+        // - ipAddress: false -> publicIP == false, privateIP == false
+        // - naturalLanguageNER: false -> personName/address/organization == false
+        let legacyDisabledJSON = Data(#"{"fastRedaction":{"face":false,"ipAddress":false,"naturalLanguageNER":false}}"#.utf8)
+        let legacyDisabled = try JSONDecoder().decode(AppSettings.self, from: legacyDisabledJSON)
+        #expect(legacyDisabled.fastRedaction.face == false)
+        #expect(legacyDisabled.fastRedaction.publicIP == false)
+        #expect(legacyDisabled.fastRedaction.privateIP == false)
+        #expect(legacyDisabled.fastRedaction.personName == false)
+        #expect(legacyDisabled.fastRedaction.address == false)
+        #expect(legacyDisabled.fastRedaction.organization == false)
+
+        // 旧版 ipAddress: true 迁移后仍仅开启公网 IP，内网 IP 保持默认关闭。
+        let legacyIPTrueJSON = Data(#"{"fastRedaction":{"ipAddress":true}}"#.utf8)
+        let legacyIPTrue = try JSONDecoder().decode(AppSettings.self, from: legacyIPTrueJSON)
+        #expect(legacyIPTrue.fastRedaction.publicIP == true)
+        #expect(legacyIPTrue.fastRedaction.privateIP == false)
+        #expect(legacyIPTrue.fastRedaction.personName == true)
+        #expect(legacyIPTrue.autoFastRedactOnSelection == true)
+        #expect(legacyIPTrue.unifyRedactionStyle == true)
     }
 
     @Test("OpenAICompatibleConfig 与 PresetProvider 默认值及有效性校验")
@@ -219,18 +246,21 @@ struct SettingsAndHotKeyTests {
         store.update { settings in
             settings.showsCursorInCapture = true
             settings.defaultExportFormat = .jpeg
-            settings.fastRedaction.ipAddress = false
+            settings.fastRedaction.publicIP = false
+            settings.fastRedaction.privateIP = true
         }
 
         let reloaded = UserDefaultsSettingsStore(userDefaults: defaults, storageKey: "test.settings")
         #expect(reloaded.settings.showsCursorInCapture == true)
         #expect(reloaded.settings.defaultExportFormat == .jpeg)
-        #expect(reloaded.settings.fastRedaction.ipAddress == false)
+        #expect(reloaded.settings.fastRedaction.publicIP == false)
+        #expect(reloaded.settings.fastRedaction.privateIP == true)
 
         reloaded.resetToDefaults()
         #expect(reloaded.settings.showsCursorInCapture == false)
         #expect(reloaded.settings.defaultExportFormat == .png)
-        #expect(reloaded.settings.fastRedaction.ipAddress == true)
+        #expect(reloaded.settings.fastRedaction.publicIP == true)
+        #expect(reloaded.settings.fastRedaction.privateIP == false)
     }
 
     @Test("PromptPresetStore 初始化内置预设并支持增删改持久化与重置")

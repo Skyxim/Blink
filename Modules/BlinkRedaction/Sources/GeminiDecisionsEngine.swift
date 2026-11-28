@@ -2,14 +2,14 @@ import Foundation
 import BlinkCore
 import OSLog
 
-/// Gemini `gemini-decision-1` 可选云端策略适配器（纯 `URLSession`，多模态零输出 Token 并行判别）。
+/// Gemini Decisions API（`POST /v1beta/decisions`，模型 `gemini-decision-1`）云端决策适配器。
 /// 使用 `x-goog-api-key` 请求头鉴权（严禁拼接在 URL 查询参数中或输出至日志），
-/// 并强制消费经 `LocalPreRedactionGate` 脱敏后的 SoM 缩略图与 `⟦Rn⟧` 脱敏文本。
+/// 消费经 `LocalPreRedactionGate` 脱敏后的 SoM 缩略图与脱敏文本，并在单次前向推理中并行判别全部槽位。
 public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
     public let id: EngineID = .geminiDecisions
     public let requiresSoMImage: Bool = true
 
-    /// Gemini `gemini-decision-1` 单次请求允许的最大问题数量上限。
+    /// Gemini Decisions API 单次请求允许的最大问题数量上限。
     public static let maxQuestionsPerRequest = 1000
 
     private let configProvider: @Sendable () async -> DecisionsAPIConfig
@@ -60,7 +60,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         }
     }
 
-    // MARK: - 连通性测试（供设置页一键校验）
+    // MARK: - 连通性测试（直接探测真实 POST /v1beta/decisions 接口，不含截图像素）
 
     public static func testConnection(
         config: DecisionsAPIConfig,
@@ -74,17 +74,34 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         }
 
         let timeout = TimeInterval(max(5, min(config.timeoutSeconds, 20)))
-        let modelInfoURL = OpenAICompatibleEngine.endpointURL(base: baseURL, pathComponent: "models/\(modelName)")
-        var request = URLRequest(url: modelInfoURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = timeout
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        applyGeminiAuthHeader(to: &request, apiKey: apiKey)
+        let probeURL = endpointURL(base: baseURL)
+        var probeReq = URLRequest(url: probeURL)
+        probeReq.httpMethod = "POST"
+        probeReq.timeoutInterval = timeout
+        probeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        probeReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyGeminiAuthHeader(to: &probeReq, apiKey: apiKey)
+
+        let payload = GeminiDecisionsRequestPayload(
+            model: modelName,
+            input: .string("Connectivity check from Blink."),
+            questions: [
+                "probe": GeminiDecisionQuestionPayload(
+                    type: "noul",
+                    instructions: "Is this a connectivity check message?",
+                    criteria: [
+                        "true": "The input is a connectivity check.",
+                        "false": "The input is not a connectivity check.",
+                    ]
+                ),
+            ]
+        )
+        probeReq.httpBody = try JSONEncoder().encode(payload)
 
         let data: Data
         let http: HTTPURLResponse
         do {
-            let (raw, response) = try await session.data(for: request)
+            let (raw, response) = try await session.data(for: probeReq)
             guard let responseHTTP = response as? HTTPURLResponse else {
                 throw DecisionsAPIError.invalidResponse("non-http response")
             }
@@ -96,43 +113,15 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
             throw DecisionsAPIError.networkError(error.localizedDescription)
         }
 
-        if (200 ... 299).contains(http.statusCode) {
-            return "Gemini Decisions 连接正常（模型：\(modelName)）"
-        }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            throw DecisionsAPIError.unauthorized
+        guard (200 ... 299).contains(http.statusCode) else {
+            throw OpenAIDecisionsEngine.mapHTTPError(statusCode: http.statusCode, data: data)
         }
 
-        // 若代理未暴露模型元数据 GET 接口，降级执行最小 `:decide` 探测。
-        if [404, 405, 501].contains(http.statusCode) {
-            let probeURL = endpointURL(base: baseURL, modelName: modelName)
-            var probeReq = URLRequest(url: probeURL)
-            probeReq.httpMethod = "POST"
-            probeReq.timeoutInterval = timeout
-            probeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            probeReq.setValue("application/json", forHTTPHeaderField: "Accept")
-            applyGeminiAuthHeader(to: &probeReq, apiKey: apiKey)
-
-            let payload = GeminiDecisionsRequestPayload(
-                contents: [
-                    GeminiContent(parts: [.text("connectivity check")]),
-                ],
-                questions: [
-                    DecisionsQuestionItem(id: "N0", type: "predicate", question: "Is this a test?"),
-                ]
-            )
-            probeReq.httpBody = try JSONEncoder().encode(payload)
-            let (probeData, probeResp) = try await session.data(for: probeReq)
-            guard let probeHTTP = probeResp as? HTTPURLResponse else {
-                throw DecisionsAPIError.invalidResponse("non-http response")
-            }
-            guard (200 ... 299).contains(probeHTTP.statusCode) else {
-                throw OpenAIDecisionsEngine.mapHTTPError(statusCode: probeHTTP.statusCode, data: probeData)
-            }
-            return "Gemini Decisions 探测成功（模型：\(modelName)）"
+        let parsedItems = try OpenAIDecisionsEngine.parseRawDecisionItems(from: data)
+        guard !parsedItems.isEmpty else {
+            throw DecisionsAPIError.invalidResponse("端点返回 200 但未包含 answers 结果")
         }
-
-        throw OpenAIDecisionsEngine.mapHTTPError(statusCode: http.statusCode, data: data)
+        return "Gemini Decisions 连接正常（模型：\(modelName)）"
     }
 
     /// 构造批量问题数组（最高 1000 题）。
@@ -208,19 +197,40 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
             )
         }
 
-        var parts: [GeminiPart] = []
+        // 遵循 Gemini POST /v1beta/decisions 官方输入格式（`input` 多模态分片数组 + `questions` 字典映射）。
+        var parts: [GeminiDecisionInputPart] = []
         if let somImage = input.somImageProvider?() {
             parts.append(.inlineData(mimeType: "image/jpeg", base64Data: somImage.jpegData.base64EncodedString()))
         }
         parts.append(.text(promptText))
 
-        let payload = GeminiDecisionsRequestPayload(
-            contents: [GeminiContent(parts: parts)],
-            questions: questions
+        let choiceCriteriaMap: [String: String] = Dictionary(
+            uniqueKeysWithValues: OpenAIDecisionsEngine.choiceOptionSpecs.map { ($0.value, $0.description) }
         )
+        let noulCriteriaMap: [String: String] = [
+            "true": "需要打码以保护隐私或满足用户的打码要求",
+            "false": "无需打码，保留原样",
+        ]
+
+        var questionsMap: [String: GeminiDecisionQuestionPayload] = [:]
+        questionsMap.reserveCapacity(questions.count)
+        for item in questions {
+            let isChoice = (item.type == "choice")
+            questionsMap[item.id] = GeminiDecisionQuestionPayload(
+                type: isChoice ? "choice" : "noul",
+                instructions: item.question,
+                criteria: isChoice ? choiceCriteriaMap : noulCriteriaMap
+            )
+        }
 
         let modelName = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let url = Self.endpointURL(base: baseURL, modelName: modelName)
+        let payload = GeminiDecisionsRequestPayload(
+            model: modelName,
+            input: .parts(parts),
+            questions: questionsMap
+        )
+
+        let url = Self.endpointURL(base: baseURL)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = TimeInterval(max(5, config.timeoutSeconds))
@@ -238,6 +248,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
             }
             guard (200 ... 299).contains(http.statusCode) else {
                 let err = OpenAIDecisionsEngine.mapHTTPError(statusCode: http.statusCode, data: data)
+                BlinkLog.redaction.error("gemini decisions api http error \(http.statusCode): \(err.localizedDescription)")
                 if err == .rateLimited {
                     continuation.yield(.degraded(.rateLimitedOrBusy))
                 } else {
@@ -298,14 +309,14 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         }
     }
 
-    static func endpointURL(base: URL, modelName: String) -> URL {
+    /// 构造官方 Gemini Decisions REST 地址：`POST {baseURL}/decisions`（如 `https://generativelanguage.googleapis.com/v1beta/decisions`）。
+    static func endpointURL(base: URL) -> URL {
         var raw = base.absoluteString
         while raw.hasSuffix("/") { raw.removeLast() }
-        if raw.hasSuffix(":decide") || raw.hasSuffix("/decisions") {
+        if raw.hasSuffix("/decisions") {
             return URL(string: raw) ?? base
         }
-        let cleanModel = modelName.hasPrefix("models/") ? String(modelName.dropFirst("models/".count)) : modelName
-        return URL(string: "\(raw)/models/\(cleanModel):decide") ?? base
+        return OpenAICompatibleEngine.endpointURL(base: base, pathComponent: "decisions")
     }
 
     private static func applyGeminiAuthHeader(to request: inout URLRequest, apiKey: String?) {
@@ -318,18 +329,30 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
     }
 }
 
-// MARK: - Gemini Decisions 内部请求 DTO
+// MARK: - Gemini POST /v1beta/decisions 官方请求 DTO
 
 private struct GeminiDecisionsRequestPayload: Encodable {
-    let contents: [GeminiContent]
-    let questions: [DecisionsQuestionItem]
+    let model: String
+    let input: GeminiDecisionsInput
+    let questions: [String: GeminiDecisionQuestionPayload]
 }
 
-private struct GeminiContent: Encodable {
-    let parts: [GeminiPart]
+private enum GeminiDecisionsInput: Encodable {
+    case string(String)
+    case parts([GeminiDecisionInputPart])
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case let .string(text):
+            try container.encode(text)
+        case let .parts(parts):
+            try container.encode(parts)
+        }
+    }
 }
 
-private enum GeminiPart: Encodable {
+private enum GeminiDecisionInputPart: Encodable {
     case text(String)
     case inlineData(mimeType: String, base64Data: String)
 
@@ -357,4 +380,10 @@ private enum GeminiPart: Encodable {
             try container.encode(InlineDataBody(mimeType: mimeType, data: base64Data), forKey: .inlineData)
         }
     }
+}
+
+private struct GeminiDecisionQuestionPayload: Encodable {
+    let type: String
+    let instructions: String
+    let criteria: [String: String]?
 }

@@ -382,9 +382,17 @@ public enum RuleProjection {
                     fastMatches.append(downgraded)
                     continue
                 }
-            } else if match.ruleID == "ip.v4" || match.ruleID == "ip.v6" {
-                if PublicEntityGuard.isNonSensitiveIP(match.matchedText) {
+            } else if match.ruleID.hasPrefix("ip.") {
+                guard let scope = PublicEntityGuard.classifyIPAddress(match.matchedText) else {
                     continue
+                }
+                switch scope {
+                case .nonSensitive:
+                    continue
+                case .publicNetwork:
+                    guard config.detectPublicIPAddresses else { continue }
+                case .privateNetwork:
+                    guard config.detectPrivateIPAddresses else { continue }
                 }
             }
 
@@ -413,9 +421,9 @@ public enum RuleProjection {
                 continue
             }
 
-            // (1) 字段/表头治理直驱（仅响应敏感表，且遵守非敏感表/排除表/空值过滤）。
+            // (1) 字段/表头治理直驱（仅响应敏感表，且遵守非敏感表/排除表/空值过滤及独立类别开关）。
             if case let .sensitive(category) = annotation.governingLabelPolicy,
-               FieldLabelLexicon.isCategoryEnabled(category, in: config)
+               FieldLabelLexicon.isFieldEnabled(for: annotation.governingLabelText ?? "", category: category, in: config)
             {
                 // 地址字段内若只是孤立宏观地名（如 "地址: 中国"），依然放行！
                 let blockedByMacroGeo = (category == .address && GeoGranularityClassifier.isPureMacroRegion(span.logicalText))
@@ -453,8 +461,8 @@ public enum RuleProjection {
                 }
             }
 
-            // (2) 跨行缝合文本上的细粒度完整住址检测（即使没有「地址」字段标签也能精准抓出完整跨行街道门牌）。
-            if config.enableNaturalLanguageNER {
+            // (2) 跨行缝合文本上的细粒度完整住址检测（由「详细地址」独立开关控制，不与其他实体捆绑）。
+            if config.detectAddresses {
                 let fineRanges = GeoGranularityClassifier.findFineAddressRanges(in: span.logicalText)
                 for fineRange in fineRanges {
                     let lineSpans = span.lineSpans(for: fineRange, in: graph, ocrLinesByIndex: linesByIndex)
@@ -477,8 +485,10 @@ public enum RuleProjection {
             }
         }
 
-        // 4c. 语境增强的 NLTagger NER（彻底告别宏观地名与公共品牌盲打）。
-        if config.enableNaturalLanguageNER {
+        // 4c. 语境增强的 NLTagger NER（按人名 / 详细地址 / 组织机构独立开关分别过滤，彻底告别宏观地名与公共品牌盲打）。
+        if config.enableNaturalLanguageNER,
+           config.detectPersonNames || config.detectAddresses || config.detectOrganizations
+        {
             let nerMatches = runContextAwareNER(
                 graph: graph,
                 stitchedSpansByHeadID: stitchedSpansByHeadID,
@@ -768,6 +778,7 @@ public enum RuleProjection {
 
                 switch tag {
                 case .placeName:
+                    guard config.detectAddresses else { return true }
                     // 地理三级分级：国家/州/省/城市（macroRegion）一律跳过！
                     let granularity = GeoGranularityClassifier.classify(
                         candidate,
@@ -811,6 +822,7 @@ public enum RuleProjection {
                     }
 
                 case .organizationName:
+                    guard config.detectOrganizations else { return true }
                     // 知名公共品牌/软件/银行默认豁免（Tier C），其余作为语境加分项或低分建议。
                     if PublicEntityGuard.isPublicBrandOrOrganization(candidate) {
                         return true
@@ -841,6 +853,7 @@ public enum RuleProjection {
                     )
 
                 case .personalName:
+                    guard config.detectPersonNames else { return true }
                     // 排除误标为人名的公共品牌、宏观地名或字段标签词。
                     if PublicEntityGuard.isPublicBrandOrOrganization(candidate)
                         || GeoGranularityClassifier.isPureMacroRegion(candidate)

@@ -49,6 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         BlinkLog.app.info("blink launched")
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            root.settingsWindowController.present()
+        }
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)

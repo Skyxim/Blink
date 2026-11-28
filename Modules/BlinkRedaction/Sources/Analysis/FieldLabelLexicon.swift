@@ -226,18 +226,40 @@ public enum FieldLabelLexicon {
         return false
     }
 
-    /// 检查敏感类别在当前配置下是否启用（地址与人名不再与 `enableNaturalLanguageNER` 硬绑死在单一路径，仍遵循配置开关）。
+    /// 银行卡 / 银行账号类字段标签关键词（用于将 `.financial` 细分到「银行卡号」与「薪资与账户金额」独立开关）。
+    private static let bankCardLabelKeywords: [String] = [
+        "银行卡", "卡号", "银行账号", "开户行账号", "收款账号", "付款账号", "对公账号",
+        "bankcard", "cardnumber", "cardno", "bankaccount", "accountnumber", "accountno", "iban", "routingnumber",
+    ]
+
+    /// 检查指定标签与敏感类别在当前配置下是否启用（支持将 `.financial` 细分为银行卡与薪资金额，并将人名/地址/组织解耦为独立开关）。
+    public static func isFieldEnabled(
+        for rawLabel: String,
+        category: SensitiveCategory,
+        in config: RedactionConfig
+    ) -> Bool {
+        if category == .financial {
+            let norm = normalize(rawLabel)
+            let isCardLabel = bankCardLabelKeywords.contains(where: { norm.contains($0) })
+            return isCardLabel ? config.detectBankCards : config.detectFinancialAmounts
+        }
+        return isCategoryEnabled(category, in: config)
+    }
+
+    /// 检查敏感类别在当前配置下是否启用（人名、详细地址、组织机构与公私网 IP 均拥有独立开关）。
     public static func isCategoryEnabled(_ category: SensitiveCategory, in config: RedactionConfig) -> Bool {
         switch category {
         case .credential: config.detectCredentials
         case .idNumber: config.detectIDNumbers
-        case .financial: config.detectBankCards
+        case .financial: config.detectBankCards || config.detectFinancialAmounts
         case .phone: config.detectPhones
         case .email: config.detectEmails
-        case .internalHost: config.detectIPAddresses
+        case .internalHost: config.detectAnyIPAddress || config.detectMACAddresses || config.detectURLs
         case .face: config.detectFaces
         case .barcode: config.detectBarcodes
-        case .personName, .address, .organization: config.enableNaturalLanguageNER
+        case .personName: config.detectPersonNames
+        case .address: config.detectAddresses
+        case .organization: config.detectOrganizations
         case .custom: true
         }
     }

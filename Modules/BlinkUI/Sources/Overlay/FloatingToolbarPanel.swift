@@ -59,6 +59,24 @@ public final class FloatingToolbarPanel: NSPanel {
     )
     private let secondaryStack = NSStackView()
 
+    private let statusHUDPanel: NSPanel = {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 64),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.animationBehavior = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        return panel
+    }()
     private let statusContainer = GlassPillContainer(
         cornerRadius: BlinkRadius.pill(forHeight: 30),
         style: .regular,
@@ -168,7 +186,7 @@ public final class FloatingToolbarPanel: NSPanel {
         aiSplitPill.isRedacting = isRedacting
     }
 
-    /// 显示工具栏轻量 Toast / 状态玻璃胶囊（支持 0.16s 平滑渐隐渐显）。
+    /// 显示独立顶部居中 HUD 状态玻璃胶囊（与工具栏完全解耦，绝不引起工具栏尺寸或位置跳动）。
     public func showStatus(
         _ message: String,
         isProgress: Bool = false,
@@ -191,20 +209,24 @@ public final class FloatingToolbarPanel: NSPanel {
             statusIconView.isHidden = false
         }
 
-        let wasHidden = statusContainer.isHidden
+        let wasHidden = !statusHUDPanel.isVisible || statusContainer.isHidden
         statusContainer.isHidden = false
-        relayoutPanel()
+        layoutAndPositionStatusHUD()
 
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            statusHUDPanel.alphaValue = 1.0
             statusContainer.alphaValue = 1.0
+            statusHUDPanel.orderFrontRegardless()
         } else {
+            statusContainer.alphaValue = 1.0
             if wasHidden {
-                statusContainer.alphaValue = 0.0
+                statusHUDPanel.alphaValue = 0.0
             }
+            statusHUDPanel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.16
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                statusContainer.animator().alphaValue = 1.0
+                statusHUDPanel.animator().alphaValue = 1.0
             }
         }
 
@@ -218,34 +240,52 @@ public final class FloatingToolbarPanel: NSPanel {
         }
     }
 
-    /// 隐藏轻量状态玻璃胶囊。
+    /// 隐藏独立状态玻璃胶囊（不影响悬浮工具栏位置）。
     public func hideStatus() {
         statusDismissWorkItem?.cancel()
         statusDismissWorkItem = nil
         statusSpinner.stopAnimation(nil)
-        guard !statusContainer.isHidden else { return }
+        guard statusHUDPanel.isVisible || !statusContainer.isHidden else { return }
 
         statusAnimationGeneration &+= 1
         let expectedGen = statusAnimationGeneration
 
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            statusContainer.alphaValue = 0.0
+            statusHUDPanel.alphaValue = 0.0
             statusContainer.isHidden = true
-            relayoutPanel()
+            statusHUDPanel.orderOut(nil)
             return
         }
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            statusContainer.animator().alphaValue = 0.0
+            statusHUDPanel.animator().alphaValue = 0.0
         } completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.statusAnimationGeneration == expectedGen else { return }
                 self.statusContainer.isHidden = true
-                self.relayoutPanel()
+                self.statusHUDPanel.orderOut(nil)
             }
         }
+    }
+
+    public override func orderOut(_ sender: Any?) {
+        statusDismissWorkItem?.cancel()
+        statusDismissWorkItem = nil
+        statusSpinner.stopAnimation(nil)
+        statusContainer.isHidden = true
+        statusHUDPanel.orderOut(nil)
+        super.orderOut(sender)
+    }
+
+    public override func close() {
+        statusDismissWorkItem?.cancel()
+        statusDismissWorkItem = nil
+        statusSpinner.stopAnimation(nil)
+        statusContainer.isHidden = true
+        statusHUDPanel.orderOut(nil)
+        super.close()
     }
 
     /// 自动吸附选区下沿；空间不足翻到上沿或内部，并水平夹紧屏幕边界。
@@ -253,6 +293,9 @@ public final class FloatingToolbarPanel: NSPanel {
         lastAnchorSelectionRect = selectionAppKitRect
         lastAnchorScreenFrame = screenAppKitFrame
         applyPositioning()
+        if statusHUDPanel.isVisible {
+            layoutAndPositionStatusHUD()
+        }
     }
 
     public func dismissPopovers() {
@@ -278,7 +321,6 @@ public final class FloatingToolbarPanel: NSPanel {
 
         rootStack.addArrangedSubview(mainRowContainer)
         rootStack.addArrangedSubview(secondaryRowContainer)
-        rootStack.addArrangedSubview(statusContainer)
 
         wrapper.addSubview(rootStack)
         let insets = Self.shadowBleedInsets
@@ -474,6 +516,60 @@ public final class FloatingToolbarPanel: NSPanel {
             statusContainer.heightAnchor.constraint(equalToConstant: Self.statusPillHeight),
             statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
         ])
+
+        // 挂载到独立的顶部居中 HUD 浮窗中，彻底与悬浮工具栏布局隔离。
+        let hudWrapper = NSView()
+        hudWrapper.wantsLayer = true
+        hudWrapper.layer?.masksToBounds = false
+        hudWrapper.addSubview(statusContainer)
+        let insets = Self.shadowBleedInsets
+        NSLayoutConstraint.activate([
+            statusContainer.leadingAnchor.constraint(equalTo: hudWrapper.leadingAnchor, constant: insets.left),
+            statusContainer.trailingAnchor.constraint(equalTo: hudWrapper.trailingAnchor, constant: -insets.right),
+            statusContainer.topAnchor.constraint(equalTo: hudWrapper.topAnchor, constant: insets.top),
+            statusContainer.bottomAnchor.constraint(equalTo: hudWrapper.bottomAnchor, constant: -insets.bottom),
+        ])
+        statusHUDPanel.contentView = hudWrapper
+    }
+
+    /// 计算并将独立状态 HUD 胶囊定位于当前活动屏幕顶部正中（避开菜单栏与刘海，不遮挡工具栏且永不引起工具栏位移）。
+    private func layoutAndPositionStatusHUD() {
+        statusHUDPanel.contentView?.layoutSubtreeIfNeeded()
+        let contentSize = statusContainer.fittingSize
+        let insets = Self.shadowBleedInsets
+        let visibleWidth = ceil(max(contentSize.width, 80))
+        let visibleHeight = Self.statusPillHeight
+        let panelSize = NSSize(
+            width: visibleWidth + insets.left + insets.right,
+            height: visibleHeight + insets.top + insets.bottom
+        )
+        statusHUDPanel.setContentSize(panelSize)
+
+        let anchorScreenFrame: NSRect
+        let visibleTopY: CGFloat
+        if !lastAnchorScreenFrame.isEmpty {
+            anchorScreenFrame = lastAnchorScreenFrame
+            if let matchedScreen = NSScreen.screens.first(where: {
+                abs($0.frame.minX - lastAnchorScreenFrame.minX) < 2
+                    && abs($0.frame.minY - lastAnchorScreenFrame.minY) < 2
+            }) {
+                visibleTopY = matchedScreen.visibleFrame.maxY - 14
+            } else {
+                visibleTopY = lastAnchorScreenFrame.maxY - 48
+            }
+        } else if let mainScreen = NSScreen.main {
+            anchorScreenFrame = mainScreen.frame
+            visibleTopY = mainScreen.visibleFrame.maxY - 14
+        } else {
+            return
+        }
+
+        let visibleX = anchorScreenFrame.midX - visibleWidth * 0.5
+        let visibleY = visibleTopY - visibleHeight
+        statusHUDPanel.setFrameOrigin(NSPoint(
+            x: floor(visibleX - insets.left),
+            y: floor(visibleY - insets.bottom)
+        ))
     }
 
     private func makeToolButton(tool: CanvasTool, symbol: String, tooltip: String) -> ToolbarIconButton {

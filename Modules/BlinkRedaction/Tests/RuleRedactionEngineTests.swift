@@ -100,13 +100,15 @@ struct RuleRedactionEngineTests {
             makeLine("phone: 13900139000, email: dev@example.com", index: 0, y: 10),
             makeLine("id: 11010519491231002X card: 4111-1111-1111-1111", index: 1, y: 40),
             makeLine("token: sk-proj-AbCdEf1234567890XyZ99", index: 2, y: 70),
-            makeLine("host: 10.0.12.8 and version 1.2.3.4", index: 3, y: 100),
+            makeLine("public: 47.98.123.45 lan: 10.0.12.8 and version 1.2.3.4", index: 3, y: 100),
         ]
 
-        // 1. 默认统一风格模式（unifyRedactionStyle = true）：所有类别统一使用默认样式。
+        // 1. 默认统一风格模式（unifyRedactionStyle = true）：所有类别统一使用默认样式，且 IP 默认仅打公网。
         var unifiedConfig = RedactionConfig.default
         unifiedConfig.defaultTextRedactionStyle = .pixelate
         #expect(unifiedConfig.unifyRedactionStyle == true)
+        #expect(unifiedConfig.detectPublicIPAddresses == true)
+        #expect(unifiedConfig.detectPrivateIPAddresses == false)
 
         let unifiedResult = engine.detect(in: lines, config: unifiedConfig)
         let categories = Set(unifiedResult.matches.map(\.category))
@@ -118,10 +120,11 @@ struct RuleRedactionEngineTests {
         #expect(categories.contains(.credential))
         #expect(categories.contains(.internalHost))
 
-        // 版本号 1.2.3.4 不应被当作 IP 命中。
+        // 默认仅命中公网 IP 47.98.123.45；内网 IP 10.0.12.8 与版本号 1.2.3.4 不命中。
         let ipMatches = unifiedResult.matches.filter { $0.category == .internalHost }
         #expect(ipMatches.count == 1)
-        #expect(ipMatches.first?.matchedText == "10.0.12.8")
+        #expect(ipMatches.first?.matchedText == "47.98.123.45")
+        #expect(ipMatches.first?.ruleID == "ip.public.v4")
 
         for match in unifiedResult.matches {
             #expect(match.style == .pixelate)
@@ -138,6 +141,85 @@ struct RuleRedactionEngineTests {
         for match in categorizedResult.matches where match.category == .phone || match.category == .email {
             #expect(match.style == .pixelate)
         }
+    }
+
+    @Test("公网 / 内网 IP 分类器与分离开关精确区分 RFC 保留段、公共 DNS 与公网地址")
+    func publicVsPrivateIPClassificationAndSeparateToggles() {
+        // 1. 范围分类校验
+        #expect(PublicEntityGuard.classifyIPAddress("47.98.123.45") == .publicNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("2408:8207:1234::1") == .publicNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("192.168.1.10:8080") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("10.0.0.8") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("172.16.5.20") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("100.64.12.9") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("198.18.0.1") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("fe80::1%en0") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("fd00::1") == .privateNetwork)
+        #expect(PublicEntityGuard.classifyIPAddress("::ffff:192.168.0.1") == .privateNetwork)
+
+        // 回环、掩码、文档网段与常见公共 DNS 均属非敏感
+        #expect(PublicEntityGuard.classifyIPAddress("127.0.0.1") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("0.0.0.0") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("255.255.255.0") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("8.8.8.8") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("1.1.1.1") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("2001:db8::1") == .nonSensitive)
+        #expect(PublicEntityGuard.classifyIPAddress("::1") == .nonSensitive)
+
+        // 2. 分离开关独立验证
+        let engine = RuleRedactionEngine()
+        let lines = [
+            makeLine("wan 47.98.123.45 lan 192.168.1.8 dns 8.8.8.8 loopback 127.0.0.1 v6 2408:8207:1234::1 ula fd12:3456::1", index: 0),
+        ]
+
+        // 默认：只打公网 IP
+        let defaultHits = Set(engine.detect(in: lines, config: .default).matches.map(\.matchedText))
+        #expect(defaultHits.contains("47.98.123.45"))
+        #expect(defaultHits.contains("2408:8207:1234::1"))
+        #expect(!defaultHits.contains("192.168.1.8"))
+        #expect(!defaultHits.contains("fd12:3456::1"))
+        #expect(!defaultHits.contains("8.8.8.8"))
+        #expect(!defaultHits.contains("127.0.0.1"))
+
+        // 仅开启内网 IP、关闭公网 IP
+        var privateOnly = RedactionConfig.default
+        privateOnly.detectPublicIPAddresses = false
+        privateOnly.detectPrivateIPAddresses = true
+        let privateHits = Set(engine.detect(in: lines, config: privateOnly).matches.map(\.matchedText))
+        #expect(privateHits.contains("192.168.1.8"))
+        #expect(privateHits.contains("fd12:3456::1"))
+        #expect(!privateHits.contains("47.98.123.45"))
+        #expect(!privateHits.contains("2408:8207:1234::1"))
+        #expect(!privateHits.contains("8.8.8.8"))
+    }
+
+    @Test("新增常见类型规则：车牌号、固定电话、MAC 地址与网址受各自开关控制")
+    func commonTypeRulesAndIndependentToggles() {
+        let engine = RuleRedactionEngine()
+        let lines = [
+            makeLine("车牌：粤B·12345 新能源：京AD12345 座机：010-88886666", index: 0, y: 10),
+            makeLine("mac: A4:83:E7:12:34:56 zero: 00:00:00:00:00:00 url: https://internal.corp.example/admin", index: 1, y: 40),
+        ]
+
+        // 默认配置：车牌与固定电话开启，MAC 地址与网址默认关闭
+        let defaultHits = Set(engine.detect(in: lines, config: .default).matches.map(\.matchedText))
+        #expect(defaultHits.contains("粤B·12345"))
+        #expect(defaultHits.contains("京AD12345"))
+        #expect(defaultHits.contains("010-88886666"))
+        #expect(!defaultHits.contains("A4:83:E7:12:34:56"))
+        #expect(!defaultHits.contains("https://internal.corp.example/admin"))
+
+        // 开启 MAC 地址与网址，关闭车牌号
+        var customConfig = RedactionConfig.default
+        customConfig.detectMACAddresses = true
+        customConfig.detectURLs = true
+        customConfig.detectLicensePlates = false
+        let customHits = Set(engine.detect(in: lines, config: customConfig).matches.map(\.matchedText))
+        #expect(customHits.contains("A4:83:E7:12:34:56"))
+        #expect(!customHits.contains("00:00:00:00:00:00"))
+        #expect(customHits.contains("https://internal.corp.example/admin"))
+        #expect(!customHits.contains("粤B·12345"))
+        #expect(!customHits.contains("京AD12345"))
     }
 
     @Test("跨行断开长 Token 相邻行拼接二次匹配可同时回落到两行并遵循样式策略")

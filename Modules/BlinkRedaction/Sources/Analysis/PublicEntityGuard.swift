@@ -1,5 +1,16 @@
 import Foundation
 import BlinkCore
+import Network
+
+/// IP 地址归属范围分类（基于 RFC 保留段按字节精确判定）。
+public enum IPAddressScope: String, Sendable, Hashable {
+    /// 可全球路由的公网 IPv4 / IPv6 地址（默认打码）。
+    case publicNetwork
+    /// 内网 / 私有 / 共享地址段（RFC 1918、CGNAT 100.64/10、链路本地 169.254/16、FakeIP/基准 198.18/15、IPv6 ULA fc00::/7、fe80::/10；默认关闭，可按需开启）。
+    case privateNetwork
+    /// 非敏感特殊地址（回环、未指定、子网掩码/组播/保留段、文档示例网段、常见公共 DNS 服务器；始终放行）。
+    case nonSensitive
+}
 
 /// 公共实体、开发符号、特殊 IP 与空值占位守卫（Tier C 豁免集）：
 /// 与地理分级共同解决「地区只是问题之一」的同类无语境误打。
@@ -133,21 +144,169 @@ public enum PublicEntityGuard {
         return false
     }
 
-    /// 判断 IPv4/IPv6 是否属于非敏感特殊地址（回环、通配、子网掩码、常见公共 DNS）。
-    public static func isNonSensitiveIP(_ ip: String) -> Bool {
-        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch trimmed {
-        case "127.0.0.1", "0.0.0.0", "::1", "::",
-             "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1",
-             "9.9.9.9", "223.5.5.5", "223.6.6.6", "114.114.114.114", "119.29.29.29":
-            return true
-        default:
-            // 子网掩码（如 255.255.255.0 / 255.255.0.0 / 255.255.255.255）
-            if trimmed.hasPrefix("255.255.") {
-                return true
+    /// 常见公共 DNS IPv4 地址（始终按非敏感放行）。
+    private static let wellKnownPublicDNSv4: Set<String> = [
+        "1.1.1.1", "1.0.0.1",
+        "8.8.8.8", "8.8.4.4",
+        "9.9.9.9", "149.112.112.112",
+        "208.67.222.222", "208.67.220.220",
+        "223.5.5.5", "223.6.6.6",
+        "114.114.114.114", "114.114.115.115",
+        "119.29.29.29", "180.76.76.76",
+    ]
+
+    /// 常见公共 DNS IPv6 地址字节表示（支持压缩与展开写法统一比对）。
+    private static let wellKnownPublicDNSv6Raw: Set<Data> = Set(
+        [
+            "2606:4700:4700::1111", "2606:4700:4700::1001",
+            "2001:4860:4860::8888", "2001:4860:4860::8844",
+            "2620:fe::fe", "2620:fe::9",
+            "2400:3200::1", "2400:3200:baba::1",
+        ].compactMap { IPv6Address($0)?.rawValue }
+    )
+
+    /// 对 IPv4 / IPv6 文本执行精确 RFC 范围分类；支持剥离外层 `[...]`、`%zone`、CIDR `/prefix` 及 IPv4 `:port`。
+    /// 非合法 IP 字符串返回 `nil`。
+    public static func classifyIPAddress(_ raw: String) -> IPAddressScope? {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+
+        // 剥离 CIDR 前缀长度（如 192.168.1.0/24、2001:db8::/32）。
+        if let slashIndex = candidate.firstIndex(of: "/") {
+            let suffix = candidate[candidate.index(after: slashIndex)...]
+            guard !suffix.isEmpty, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return nil
             }
-            return false
+            candidate = String(candidate[..<slashIndex])
         }
+
+        // 剥离方括号与可选端口（如 [fe80::1]:8080）。
+        if candidate.hasPrefix("[") {
+            guard let closeIndex = candidate.firstIndex(of: "]") else { return nil }
+            let afterBracket = candidate[candidate.index(after: closeIndex)...]
+            if !afterBracket.isEmpty {
+                guard afterBracket.hasPrefix(":") else { return nil }
+                let port = afterBracket.dropFirst()
+                guard !port.isEmpty, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            }
+            candidate = String(candidate[candidate.index(after: candidate.startIndex) ..< closeIndex])
+        }
+
+        // 剥离 IPv6 接口区域后缀（如 fe80::1%en0）。
+        if let percentIndex = candidate.firstIndex(of: "%") {
+            candidate = String(candidate[..<percentIndex])
+        }
+
+        // 仅含单个冒号时视为 IPv4:port 并剥离端口。
+        let colonCount = candidate.filter { $0 == ":" }.count
+        if colonCount == 1, let colonIndex = candidate.firstIndex(of: ":") {
+            let port = candidate[candidate.index(after: colonIndex)...]
+            guard !port.isEmpty, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            candidate = String(candidate[..<colonIndex])
+        }
+
+        if let ipv4 = IPv4Address(candidate) {
+            let bytes = Array(ipv4.rawValue)
+            return classifyIPv4Bytes(bytes, canonicalString: candidate.lowercased())
+        }
+
+        if colonCount >= 2, let ipv6 = IPv6Address(candidate) {
+            return classifyIPv6Address(ipv6)
+        }
+
+        return nil
+    }
+
+    /// 判断是否为可全球路由的公网 IP。
+    public static func isPublicIP(_ ip: String) -> Bool {
+        classifyIPAddress(ip) == .publicNetwork
+    }
+
+    /// 判断是否为内网 / 私有 / 共享地址段 IP。
+    public static func isPrivateIP(_ ip: String) -> Bool {
+        classifyIPAddress(ip) == .privateNetwork
+    }
+
+    /// 判断 IPv4/IPv6 是否属于非敏感特殊地址（回环、未指定、子网掩码/保留、文档网段、常见公共 DNS）。
+    public static func isNonSensitiveIP(_ ip: String) -> Bool {
+        classifyIPAddress(ip) == .nonSensitive
+    }
+
+    private static func classifyIPv4Bytes(_ bytes: [UInt8], canonicalString: String) -> IPAddressScope {
+        guard bytes.count == 4 else { return .nonSensitive }
+        let b0 = bytes[0]
+        let b1 = bytes[1]
+        let b2 = bytes[2]
+
+        // 1. 始终放行的特殊/公共基础设施地址：
+        // - 0.0.0.0/8 (未指定)
+        // - 127.0.0.0/8 (回环)
+        // - 192.0.0.0/24 (IETF 协议保留)
+        // - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (RFC 5737 文档示例)
+        // - 224.0.0.0/4 (组播), 240.0.0.0/4 (保留与子网掩码/广播 255.x.x.x)
+        // - 常见公共 DNS 服务器
+        if b0 == 0 || b0 == 127 || b0 >= 224 {
+            return .nonSensitive
+        }
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2))
+            || (b0 == 198 && b1 == 51 && b2 == 100)
+            || (b0 == 203 && b1 == 0 && b2 == 113)
+        {
+            return .nonSensitive
+        }
+        if wellKnownPublicDNSv4.contains(canonicalString) {
+            return .nonSensitive
+        }
+
+        // 2. 内网 / 私有 / 共享地址段：
+        // - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC 1918)
+        // - 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale 等虚拟专网)
+        // - 169.254.0.0/16 (RFC 3927 链路本地)
+        // - 198.18.0.0/15 (RFC 2544 基准测试 / 常见代理 FakeIP 网段)
+        if b0 == 10
+            || (b0 == 172 && (16 ... 31).contains(b1))
+            || (b0 == 192 && b1 == 168)
+            || (b0 == 100 && (64 ... 127).contains(b1))
+            || (b0 == 169 && b1 == 254)
+            || (b0 == 198 && (b1 == 18 || b1 == 19))
+        {
+            return .privateNetwork
+        }
+
+        return .publicNetwork
+    }
+
+    private static func classifyIPv6Address(_ ipv6: IPv6Address) -> IPAddressScope {
+        let raw = ipv6.rawValue
+        let bytes = Array(raw)
+        guard bytes.count == 16 else { return .nonSensitive }
+
+        // IPv4 映射地址 ::ffff:a.b.c.d → 按内嵌 IPv4 判定。
+        let isIPv4Mapped = bytes[0 ..< 10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+        if isIPv4Mapped {
+            let v4Bytes = Array(bytes[12 ..< 16])
+            let v4String = v4Bytes.map(String.init).joined(separator: ".")
+            return classifyIPv4Bytes(v4Bytes, canonicalString: v4String)
+        }
+
+        // 1. 非敏感特殊地址：:: (未指定)、::1 (回环)、ff00::/8 (组播)、2001:db8::/32 (文档示例)、公共 DNS。
+        let isUnspecified = bytes.allSatisfy { $0 == 0 }
+        let isLoopback = bytes[0 ..< 15].allSatisfy { $0 == 0 } && bytes[15] == 1
+        let isMulticast = bytes[0] == 0xFF
+        let isDocumentation = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8
+        if isUnspecified || isLoopback || isMulticast || isDocumentation || wellKnownPublicDNSv6Raw.contains(raw) {
+            return .nonSensitive
+        }
+
+        // 2. 内网 / 私有地址段：fc00::/7 (ULA)、fe80::/10 (链路本地)、fec0::/10 (站点本地)。
+        let isULA = (bytes[0] & 0xFE) == 0xFC
+        let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+        let isSiteLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0
+        if isULA || isLinkLocal || isSiteLocal {
+            return .privateNetwork
+        }
+
+        return .publicNetwork
     }
 
     /// 判断已过 Luhn 校验的 13–19 位数字是否具备常见银行卡 BIN 前缀（银联 62 / Visa 4 / MasterCard 51-55 & 2221-2720 / Amex 34 & 37 / JCB 35 / Discover 6011 & 65）。
