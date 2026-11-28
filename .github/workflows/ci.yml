@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: 构建、单测与无证书打包验证
+    # 若 GitHub 托管池调整，可切换至最新支持 macOS 26 SDK 的 Apple Silicon runner
+    runs-on: macos-26
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 缓存 Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: ${{ runner.os }}-homebrew-tuist-${{ hashFiles('Tuist.swift', 'Project.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-homebrew-tuist-
+
+      - name: 安装 Tuist
+        run: |
+          if ! command -v tuist >/dev/null 2>&1; then
+            brew install --quiet tuist
+          fi
+          tuist version
+
+      - name: 缓存 Tuist SPM 依赖与构建产物
+        uses: actions/cache@v4
+        with:
+          path: Tuist/.build
+          key: ${{ runner.os }}-tuist-spm-${{ hashFiles('Tuist/Package.swift', 'Tuist/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-tuist-spm-
+
+      - name: 解析并安装外部 SPM 依赖
+        run: tuist install
+
+      - name: 生成 Xcode 工程
+        run: tuist generate --no-open
+
+      - name: 检查 Metal Toolchain
+        run: xcrun -find metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: 运行单元测试（ad-hoc 签名）
+        run: |
+          xcodebuild test \
+            -workspace Mosa.xcworkspace \
+            -scheme Mosa \
+            -destination 'platform=macOS,arch=arm64' \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 60 \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: 验证 Release 构建与 DMG/ZIP 打包
+        run: ./scripts/package-dmg.sh --version "ci-${{ github.run_number }}" --output-dir dist
+
+      - name: 上传构建与打包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mosa-dist-arm64
+          path: dist/
+          if-no-files-found: error

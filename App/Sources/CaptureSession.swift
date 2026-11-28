@@ -1,62 +1,209 @@
+import AppKit
 import MosaCanvas
+import MosaCapture
 import MosaCore
+import MosaRedaction
+import MosaUI
 
-/// 单次截图会话协调器（Phase 0：权限检查 → 主屏定格写入剪贴板；Phase 1 接入遮罩与选区状态机）。
+/// 单次截图会话状态机协调器：权限检查 → 多屏并行定格 → 遮罩吸附与标注 → 导出/贴图/移交辅助窗口。
+@MainActor
 final class CaptureSession {
     enum State: Equatable {
         case idle
-        case capturing
+        case checkingPermission
+        case onboarding
+        case freezing
+        case selecting
+        case adjusting
+        case annotating
+        case finishing
+        case assistant
     }
 
     private let permissionChecker: PermissionChecking
     private let screenCapturer: ScreenCapturing
+    private let axHitTester: any ElementHitTesting
+    private let redactionPipeline: any RedactionPipeline
+    private let renderer: DocumentRenderer
     private let exporter: DocumentExporter
+    private let settingsStore: UserDefaultsSettingsStore
+    private let presetStore: PromptPresetStore
+
     private let onRequirePermission: () -> Void
+    private let onRecordLastDocument: (CaptureDocument) -> Void
+    private let onOpenPin: (CaptureDocument) -> Void
+    private let onOpenAssistant: (AssistantHandoffPayload) -> Void
 
     private(set) var state: State = .idle
-    private var activeTask: Task<Void, Never>?
+    private var freezeTask: Task<Void, Never>?
+    private var activeOverlay: OverlayController?
 
     init(
         permissionChecker: PermissionChecking,
         screenCapturer: ScreenCapturing,
+        axHitTester: any ElementHitTesting,
+        redactionPipeline: any RedactionPipeline,
+        renderer: DocumentRenderer,
         exporter: DocumentExporter,
-        onRequirePermission: @escaping () -> Void
+        settingsStore: UserDefaultsSettingsStore,
+        presetStore: PromptPresetStore,
+        onRequirePermission: @escaping () -> Void,
+        onRecordLastDocument: @escaping (CaptureDocument) -> Void,
+        onOpenPin: @escaping (CaptureDocument) -> Void,
+        onOpenAssistant: @escaping (AssistantHandoffPayload) -> Void
     ) {
         self.permissionChecker = permissionChecker
         self.screenCapturer = screenCapturer
+        self.axHitTester = axHitTester
+        self.redactionPipeline = redactionPipeline
+        self.renderer = renderer
         self.exporter = exporter
+        self.settingsStore = settingsStore
+        self.presetStore = presetStore
         self.onRequirePermission = onRequirePermission
+        self.onRecordLastDocument = onRecordLastDocument
+        self.onOpenPin = onOpenPin
+        self.onOpenAssistant = onOpenAssistant
     }
 
+    /// 触发一次截屏会话；若当前已有活动会话，先取消再重新开始。
     func triggerCapture() {
+        if state != .idle {
+            MosaLog.capture.info("restarting active capture session")
+            cancel()
+        }
+
+        state = .checkingPermission
         if permissionChecker.screenCaptureStatus() != .authorized {
             MosaLog.capture.notice("screen capture permission denied, presenting onboarding")
+            state = .onboarding
             onRequirePermission()
+            state = .idle
             return
         }
 
-        activeTask?.cancel()
-        state = .capturing
-        activeTask = Task { [weak self] in
+        state = .freezing
+        let showsCursor = settingsStore.settings.showsCursorInCapture
+        let capturer = screenCapturer
+
+        freezeTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.state = .idle }
             do {
-                let frame = try await screenCapturer.captureMainDisplay()
+                let frames = try await capturer.captureAllDisplays(showsCursor: showsCursor)
                 try Task.checkCancellation()
-                let document = CaptureDocument(frame: frame)
-                try exporter.copyToPasteboard(document: document)
-                MosaLog.capture.info("captured main display (\(frame.image.width)x\(frame.image.height)) to pasteboard")
+                guard !frames.isEmpty else {
+                    MosaLog.capture.error("capture returned empty frame list")
+                    self.state = .idle
+                    return
+                }
+                MosaLog.capture.info("captured \(frames.count) display(s), entering overlay selection")
+                self.presentOverlay(with: frames)
             } catch is CancellationError {
-                MosaLog.capture.debug("capture session cancelled")
+                MosaLog.capture.debug("capture freeze task cancelled")
+                self.state = .idle
             } catch {
                 MosaLog.capture.error("capture session failed: \(error.localizedDescription)")
+                self.state = .idle
+                self.presentCaptureFailureAlert(error)
             }
         }
     }
 
+    /// 屏幕配置变化时自动取消活动会话。
+    func handleScreenParametersChanged() {
+        if state != .idle {
+            MosaLog.capture.notice("display parameters changed during active session, cancelling")
+            cancel()
+        }
+    }
+
+    /// 立即取消当前会话并释放遮罩资源。
     func cancel() {
-        activeTask?.cancel()
-        activeTask = nil
+        freezeTask?.cancel()
+        freezeTask = nil
+        activeOverlay?.dismiss()
+        activeOverlay = nil
         state = .idle
+    }
+
+    // MARK: - 遮罩编排
+
+    private func presentOverlay(with frames: [CapturedFrame]) {
+        let overlay = OverlayController(
+            frames: frames,
+            axHitTester: axHitTester,
+            redactionPipeline: redactionPipeline,
+            renderer: renderer,
+            exporter: exporter,
+            settingsStore: settingsStore,
+            presetStore: presetStore
+        )
+
+        overlay.onPhaseChanged = { [weak self] phase in
+            guard let self else { return }
+            switch phase {
+            case .selecting: self.state = .selecting
+            case .adjusting: self.state = .adjusting
+            case .annotating: self.state = .annotating
+            }
+        }
+
+        overlay.onCopyCompleted = { [weak self] document in
+            guard let self else { return }
+            self.state = .finishing
+            self.activeOverlay = nil
+            self.onRecordLastDocument(document)
+            self.state = .idle
+            MosaLog.capture.info("capture session finished via copy")
+        }
+
+        overlay.onSaveCompleted = { [weak self] document, url in
+            guard let self else { return }
+            self.state = .finishing
+            self.activeOverlay = nil
+            self.onRecordLastDocument(document)
+            self.state = .idle
+            MosaLog.capture.info("capture session finished via save (\(url?.lastPathComponent ?? "none"))")
+        }
+
+        overlay.onPinRequested = { [weak self] document in
+            guard let self else { return }
+            self.state = .finishing
+            self.activeOverlay = nil
+            self.onRecordLastDocument(document)
+            self.onOpenPin(document)
+            self.state = .idle
+            MosaLog.capture.info("capture session handed off to pin window")
+        }
+
+        overlay.onOpenAssistantRequested = { [weak self] payload in
+            guard let self else { return }
+            self.state = .assistant
+            self.activeOverlay = nil
+            self.onRecordLastDocument(payload.document)
+            self.onOpenAssistant(payload)
+            self.state = .idle
+            MosaLog.capture.info("capture session handed off to assistant window")
+        }
+
+        overlay.onCancelled = { [weak self] in
+            guard let self else { return }
+            self.activeOverlay = nil
+            self.state = .idle
+            MosaLog.capture.debug("capture overlay cancelled by user")
+        }
+
+        activeOverlay = overlay
+        state = .selecting
+        overlay.present()
+    }
+
+    private func presentCaptureFailureAlert(_ error: Error) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "截屏失败"
+        alert.informativeText = "无法捕获屏幕画面，请检查屏幕录制权限或稍后重试。\n\(error.localizedDescription)"
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 }

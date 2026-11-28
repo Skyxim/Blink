@@ -3,12 +3,27 @@ import Foundation
 import MosaCore
 
 /// 全局快捷键注册错误。
-public enum HotKeyError: Error, Sendable {
+public enum HotKeyError: Error, Sendable, LocalizedError {
     case installHandlerFailed(OSStatus)
     case registerFailed(OSStatus)
+    case conflict(existingAction: HotKeyAction)
+    case handlerNotFound(HotKeyAction)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .installHandlerFailed(status):
+            "failed to install hotkey event handler (status: \(status))"
+        case let .registerFailed(status):
+            "failed to register hotkey, it may conflict with another app (status: \(status))"
+        case let .conflict(existingAction):
+            "hotkey conflicts with action \(existingAction.rawValue)"
+        case let .handlerNotFound(action):
+            "no registered handler found for action \(action.rawValue)"
+        }
+    }
 }
 
-/// 基于 Carbon RegisterEventHotKey 的轻量全局快捷键管理器。
+/// 基于 Carbon RegisterEventHotKey 的轻量全局快捷键管理器，支持运行时重绑与冲突状态查询。
 @MainActor
 public final class HotKeyCenter: HotKeyRegistering {
     private static let signature: OSType = 0x4D4F_5341 // 'MOSA'
@@ -16,12 +31,15 @@ public final class HotKeyCenter: HotKeyRegistering {
     private struct Registration {
         let id: UInt32
         let ref: EventHotKeyRef
+        let descriptor: HotKeyDescriptor
         let handler: @MainActor @Sendable () -> Void
     }
 
     private var eventHandlerRef: EventHandlerRef?
     private var registrations: [HotKeyAction: Registration] = [:]
     private var actionByID: [UInt32: HotKeyAction] = [:]
+    private var handlersByAction: [HotKeyAction: @MainActor @Sendable () -> Void] = [:]
+    private var registrationErrors: [HotKeyAction: any Error] = [:]
     private var nextID: UInt32 = 1
 
     public init() {}
@@ -31,8 +49,24 @@ public final class HotKeyCenter: HotKeyRegistering {
         descriptor: HotKeyDescriptor,
         handler: @escaping @MainActor @Sendable () -> Void
     ) throws {
-        try installEventHandlerIfNeeded()
-        unregister(action: action)
+        handlersByAction[action] = handler
+
+        do {
+            try installEventHandlerIfNeeded()
+        } catch {
+            registrationErrors[action] = error
+            throw error
+        }
+
+        // 先卸载当前动作旧的快捷键，再检测是否与其他已注册动作冲突。
+        unregisterKeepingHandler(action: action)
+
+        if let conflictingAction = registrations.first(where: { $0.key != action && $0.value.descriptor == descriptor })?.key {
+            let error = HotKeyError.conflict(existingAction: conflictingAction)
+            registrationErrors[action] = error
+            MosaLog.capture.warning("hotkey conflict for action \(action.rawValue): already bound to \(conflictingAction.rawValue)")
+            throw error
+        }
 
         let id = nextID
         nextID &+= 1
@@ -48,17 +82,44 @@ public final class HotKeyCenter: HotKeyRegistering {
             &hotKeyRef
         )
         guard status == noErr, let hotKeyRef else {
-            throw HotKeyError.registerFailed(status)
+            let error = HotKeyError.registerFailed(status)
+            registrationErrors[action] = error
+            MosaLog.capture.error("failed to register hotkey \(descriptor.displayString) for \(action.rawValue): status \(status)")
+            throw error
         }
 
-        registrations[action] = Registration(id: id, ref: hotKeyRef, handler: handler)
+        registrations[action] = Registration(
+            id: id,
+            ref: hotKeyRef,
+            descriptor: descriptor,
+            handler: handler
+        )
         actionByID[id] = action
+        registrationErrors.removeValue(forKey: action)
+    }
+
+    /// 运行时重绑已有动作的快捷键，沿用之前注册的处理回调。
+    public func rebind(action: HotKeyAction, to descriptor: HotKeyDescriptor) throws {
+        guard let handler = handlersByAction[action] ?? registrations[action]?.handler else {
+            let error = HotKeyError.handlerNotFound(action)
+            registrationErrors[action] = error
+            throw error
+        }
+        try register(action: action, descriptor: descriptor, handler: handler)
+    }
+
+    public func registeredDescriptor(for action: HotKeyAction) -> HotKeyDescriptor? {
+        registrations[action]?.descriptor
+    }
+
+    public func registrationError(for action: HotKeyAction) -> (any Error)? {
+        registrationErrors[action]
     }
 
     public func unregister(action: HotKeyAction) {
-        guard let existing = registrations.removeValue(forKey: action) else { return }
-        actionByID.removeValue(forKey: existing.id)
-        UnregisterEventHotKey(existing.ref)
+        unregisterKeepingHandler(action: action)
+        handlersByAction.removeValue(forKey: action)
+        registrationErrors.removeValue(forKey: action)
     }
 
     public func unregisterAll() {
@@ -67,11 +128,19 @@ public final class HotKeyCenter: HotKeyRegistering {
         }
         registrations.removeAll()
         actionByID.removeAll()
+        handlersByAction.removeAll()
+        registrationErrors.removeAll()
 
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
+    }
+
+    private func unregisterKeepingHandler(action: HotKeyAction) {
+        guard let existing = registrations.removeValue(forKey: action) else { return }
+        actionByID.removeValue(forKey: existing.id)
+        UnregisterEventHotKey(existing.ref)
     }
 
     private func installEventHandlerIfNeeded() throws {

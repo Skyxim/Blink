@@ -1,0 +1,224 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（例如 0.1.0 或 v0.1.0）'
+        required: true
+        type: string
+      publish_homebrew_tap:
+        description: '发布完成后同步更新 Skyxim/homebrew-tap 中的 Casks/mosa.rb（预发布版本默认跳过）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 测试、无证书打包并发布 GitHub Release
+    # 若 GitHub 托管池调整，可切换至最新支持 macOS 26 SDK 的 Apple Silicon runner
+    runs-on: macos-26
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 解析版本号
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VERSION="$INPUT_VERSION"
+          else
+            RAW_VERSION="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VERSION="${RAW_VERSION#v}"
+          if [[ -z "$CLEAN_VERSION" || ! "$CLEAN_VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "error: invalid version '$RAW_VERSION'" >&2
+            exit 1
+          fi
+          echo "version=$CLEAN_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v$CLEAN_VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$CLEAN_VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 缓存 Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: ${{ runner.os }}-homebrew-tuist-${{ hashFiles('Tuist.swift', 'Project.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-homebrew-tuist-
+
+      - name: 安装 Tuist
+        run: |
+          if ! command -v tuist >/dev/null 2>&1; then
+            brew install --quiet tuist
+          fi
+          tuist version
+
+      - name: 缓存 Tuist SPM 依赖与构建产物
+        uses: actions/cache@v4
+        with:
+          path: Tuist/.build
+          key: ${{ runner.os }}-tuist-spm-${{ hashFiles('Tuist/Package.swift', 'Tuist/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-tuist-spm-
+
+      - name: 解析并安装外部 SPM 依赖
+        run: tuist install
+
+      - name: 生成 Xcode 工程
+        run: tuist generate --no-open
+
+      - name: 检查 Metal Toolchain
+        run: xcrun -find metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: 运行单元测试（ad-hoc 签名）
+        run: |
+          xcodebuild test \
+            -workspace Mosa.xcworkspace \
+            -scheme Mosa \
+            -destination 'platform=macOS,arch=arm64' \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 60 \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: 打包 DMG、ZIP 与校验文件
+        run: ./scripts/package-dmg.sh --version "${{ steps.version.outputs.version }}" --output-dir dist
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: Mosa ${{ steps.version.outputs.tag_name }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## 安装与使用说明
+
+            - **系统要求**：macOS 26.0 及以上，Apple Silicon（`arm64`）
+            - **开源协议**：本项目基于 **GNU General Public License v3.0 (GPLv3)** 协议开源
+            - **签名说明**：开源分发版本采用 ad-hoc 签名（不含 Apple 开发者证书或公证）
+
+            ### 通过 Homebrew 安装（推荐）
+
+            ```bash
+            brew tap skyxim/tap
+            brew install --cask --no-quarantine mosa
+            ```
+
+            ### 手动下载 DMG 安装
+
+            首次运行若遇到 macOS Gatekeeper 安全提示，可将 `Mosa.app` 拖入 `/Applications` 后在终端执行以下命令解除隔离属性：
+
+            ```bash
+            xattr -cr /Applications/Mosa.app
+            ```
+
+            下载后可使用 `SHA256SUMS.txt` 校验压缩包完整性：
+
+            ```bash
+            shasum -a 256 -c SHA256SUMS.txt
+            ```
+          files: |
+            dist/Mosa-${{ steps.version.outputs.version }}-arm64.dmg
+            dist/Mosa-${{ steps.version.outputs.version }}-arm64.zip
+            dist/SHA256SUMS.txt
+
+      - name: 从 Proton Pass 加载 Homebrew Tap 密钥
+        if: ${{ secrets.PROTON_PASS_PAT != '' }}
+        uses: protonpass/load-secret-action@v1.1.0
+        with:
+          personal-access-token: ${{ secrets.PROTON_PASS_PAT }}
+          export-env: true
+        env:
+          HOMEBREW_TAP_TOKEN: "pass://Env/ci/HOMEBREW_TAP_TOKEN"
+
+      - name: 更新 Homebrew 通用 Tap Cask
+        if: >-
+          steps.version.outputs.is_prerelease != 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_homebrew_tap) &&
+          (env.HOMEBREW_TAP_TOKEN != '' || secrets.HOMEBREW_TAP_TOKEN != '')
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ env.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_REPO: ${{ github.repository }}
+          HOMEBREW_TAP_REPO: Skyxim/homebrew-tap
+        run: |
+          set -euo pipefail
+
+          DMG_NAME="Mosa-${RELEASE_VERSION}-arm64.dmg"
+          SHA_DMG="$(awk -v target="$DMG_NAME" '$2 == target {print $1}' dist/SHA256SUMS.txt)"
+          if [[ -z "$SHA_DMG" ]]; then
+            echo "error: sha256 for ${DMG_NAME} not found in dist/SHA256SUMS.txt" >&2
+            exit 1
+          fi
+
+          rm -rf /tmp/homebrew-tap
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" /tmp/homebrew-tap
+          cd /tmp/homebrew-tap
+
+          mkdir -p Casks
+          cat <<EOF > Casks/mosa.rb
+          cask "mosa" do
+            arch arm: "arm64"
+
+            version "${RELEASE_VERSION}"
+            sha256 "${SHA_DMG}"
+
+            url "https://github.com/${RELEASE_REPO}/releases/download/v#{version}/Mosa-#{version}-#{arch}.dmg"
+            name "Mosa"
+            desc "Native macOS screenshot, OCR, and local AI privacy redaction tool"
+            homepage "https://github.com/${RELEASE_REPO}"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            depends_on arch: :arm64
+            depends_on macos: ">= :tahoe"
+
+            app "Mosa.app"
+
+            caveats <<~EOS
+              Mosa is open-source software (GPLv3) distributed with ad-hoc signing (not notarized by Apple).
+              If macOS Gatekeeper blocks the first launch, run:
+                xattr -cr /Applications/Mosa.app
+              Or reinstall with:
+                brew reinstall --cask --no-quarantine skyxim/tap/mosa
+            EOS
+
+            zap trash: [
+              "~/Library/Application Support/Mosa",
+              "~/Library/Caches/dev.mosa.app",
+              "~/Library/Preferences/dev.mosa.app.plist",
+              "~/Library/Saved Application State/dev.mosa.app.savedState",
+            ]
+          end
+          EOF
+
+          ruby -c Casks/mosa.rb
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/mosa.rb
+          if git diff --staged --quiet; then
+            echo "Casks/mosa.rb is already up to date, skipping commit."
+          else
+            git commit -m "chore: bump mosa to v${RELEASE_VERSION}"
+            git push origin main
+          fi

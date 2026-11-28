@@ -1,0 +1,398 @@
+import Foundation
+import MosaCanvas
+import MosaCore
+import MosaRedaction
+import Observation
+
+/// 辅助窗口打码与 OCR 会话状态模型，连接 `CaptureDocument` 与 `RedactionPipeline`。
+@MainActor
+@Observable
+public final class RedactionSessionModel {
+    public let document: CaptureDocument
+
+    @ObservationIgnored
+    private let pipeline: any RedactionPipeline
+    @ObservationIgnored
+    private let settingsStore: UserDefaultsSettingsStore
+    @ObservationIgnored
+    public let presetStore: PromptPresetStore
+    @ObservationIgnored
+    private let semanticRouter: SemanticEngineRouter?
+
+    /// 最近一次 OCR 识别结构化结果。
+    public private(set) var ocrResult: OCRResult?
+    /// 供右侧栏校对编辑与一键复制的 OCR 文本。
+    public var editableOCRText: String = ""
+
+    /// 当前会话合并后的全部打码建议（快速通道 + 语义通道）。
+    public private(set) var suggestions: [RedactionSuggestion] = []
+
+    /// 当前选中的 Prompt 预设 ID。
+    public var selectedPresetID: UUID?
+    /// 本次重跑附加的临时自定义自然语言指令。
+    public var customDirective: String = ""
+
+    /// 当前生效语义引擎展示名称（由 `SemanticEngineRouter` 动态解析）。
+    public private(set) var activeEngineDisplayName: String = "快速通道"
+    /// 当前活动引擎是否已就绪执行 AI 语义审查。
+    public private(set) var isSemanticEngineReady: Bool = false
+
+    /// 状态反馈字段。
+    public private(set) var isRunningRedaction: Bool = false
+    public private(set) var isRunningOCR: Bool = false
+    public private(set) var stageMessage: String?
+    public private(set) var degradeMessages: [String] = []
+    public private(set) var isDeviceNotEligibleDegrade: Bool = false
+    public private(set) var skippedLineIndices: [Int] = []
+    public private(set) var unlocatedFindings: [SemanticFinding] = []
+    public private(set) var lastSummary: RedactionSummary?
+
+    @ObservationIgnored
+    private var activeRedactionTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var activeOCRTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var engineProbeTask: Task<Void, Never>?
+
+    public init(
+        document: CaptureDocument,
+        pipeline: any RedactionPipeline,
+        settingsStore: UserDefaultsSettingsStore,
+        presetStore: PromptPresetStore,
+        semanticRouter: SemanticEngineRouter? = nil,
+        initialOCR: OCRResult? = nil,
+        initialSuggestions: [RedactionSuggestion] = [],
+        initialPresetID: UUID? = nil,
+        initialDirective: String? = nil
+    ) {
+        self.document = document
+        self.pipeline = pipeline
+        self.settingsStore = settingsStore
+        self.presetStore = presetStore
+        self.semanticRouter = semanticRouter
+        self.ocrResult = initialOCR
+        self.editableOCRText = initialOCR?.plainText ?? ""
+        self.selectedPresetID = initialPresetID ?? settingsStore.settings.selectedPresetID ?? presetStore.presets.first?.id
+        self.customDirective = initialDirective ?? ""
+
+        if !initialSuggestions.isEmpty {
+            self.suggestions = initialSuggestions
+        } else {
+            // 若文档已携带来自快捷截屏的建议打码项，则自动重建侧栏建议清单。
+            self.suggestions = document.redactions.compactMap { item in
+                guard let sid = item.suggestionID,
+                      let category = item.category,
+                      let source = item.source
+                else {
+                    return nil
+                }
+                return RedactionSuggestion(
+                    id: sid,
+                    regions: item.regions,
+                    category: category,
+                    source: source,
+                    style: item.style,
+                    reason: item.reason,
+                    isEnabled: item.isEnabled
+                )
+            }
+        }
+
+        refreshActiveEngineStatus()
+    }
+
+    /// 异步探测并更新当前语义引擎路由结果，便于辅助侧栏准确展示生效后端。
+    public func refreshActiveEngineStatus() {
+        engineProbeTask?.cancel()
+        let settings = settingsStore.settings
+        guard settings.aiRedactionEnabled else {
+            activeEngineDisplayName = "仅快速通道"
+            isSemanticEngineReady = false
+            return
+        }
+
+        guard let router = semanticRouter else {
+            activeEngineDisplayName = settings.aiEnginePreference.displayName
+            isSemanticEngineReady = true
+            return
+        }
+
+        let preference = settings.aiEnginePreference
+        engineProbeTask = Task { [weak self] in
+            let decisionResolution = await router.resolveDecisionEngine(for: nil)
+            guard !Task.isCancelled, let self else { return }
+
+            switch decisionResolution {
+            case let .resolved(engine):
+                self.activeEngineDisplayName = engine.id.localizedDisplayName
+                self.isSemanticEngineReady = true
+            case let .unavailable(reason):
+                if preference != .decisionsAPI,
+                   case let .resolved(legacyEngine) = await router.resolveEngine(for: nil)
+                {
+                    guard !Task.isCancelled else { return }
+                    self.activeEngineDisplayName = legacyEngine.id.localizedDisplayName
+                    self.isSemanticEngineReady = true
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                if case .deviceNotEligible = reason {
+                    self.activeEngineDisplayName = "快速通道守护中"
+                } else {
+                    self.activeEngineDisplayName = "仅快速通道"
+                }
+                self.isSemanticEngineReady = false
+            }
+        }
+    }
+
+    /// 执行或重跑打码管线；`skipFastChannel = true` 时复用 OCR 缓存仅重跑语义通道，保留快速通道与用户手动勾选状态。
+    public func runRedaction(skipFastChannel: Bool = false) {
+        activeRedactionTask?.cancel()
+        refreshActiveEngineStatus()
+
+        let preservedFastSuggestions: [RedactionSuggestion] = skipFastChannel
+            ? suggestions.filter { !$0.source.isSemantic }
+            : []
+
+        let activePreset = presetStore.presets.first { $0.id == selectedPresetID }
+        let trimmedDirective = customDirective.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDirective = trimmedDirective.isEmpty ? nil : trimmedDirective
+
+        var config = RedactionConfig(settings: settingsStore.settings)
+        if skipFastChannel {
+            // 用户在辅助窗口显式点击“重跑 AI 打码”时确保开启语义通道。
+            config.enableSemanticAI = true
+        }
+
+        let request = RedactionRequest(
+            documentID: document.id,
+            image: document.frame.image,
+            cropRect: document.cropRect,
+            config: config,
+            preset: activePreset,
+            customDirective: effectiveDirective,
+            skipFastChannel: skipFastChannel
+        )
+
+        isRunningRedaction = true
+        stageMessage = skipFastChannel ? "正在复用 OCR 缓存执行 AI 语义打码…" : "正在执行快速通道与 AI 隐私分析…"
+        degradeMessages = []
+        isDeviceNotEligibleDegrade = false
+        skippedLineIndices = []
+        unlocatedFindings = []
+
+        var fastBatch = preservedFastSuggestions
+        var semanticBatch: [RedactionSuggestion] = []
+
+        activeRedactionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRunningRedaction = false
+            }
+
+            do {
+                for try await event in self.pipeline.run(request) {
+                    if Task.isCancelled { return }
+
+                    switch event {
+                    case let .ocrCompleted(result):
+                        self.ocrResult = result
+                        if self.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            self.editableOCRText = result.plainText
+                        }
+                        self.stageMessage = config.enableSemanticAI ? "OCR 完成，AI 语义分析中…" : "OCR 与规则检测完成"
+
+                    case let .suggestions(batch, stage):
+                        switch stage {
+                        case .fast:
+                            fastBatch = batch
+                        case .semantic:
+                            semanticBatch.append(contentsOf: batch)
+                        }
+                        let combined = Self.deduplicate(fastBatch + semanticBatch)
+                        self.suggestions = combined
+                        self.document.apply(.replaceSuggestions(combined))
+
+                    case let .skippedLines(indices, reason):
+                        let merged = Set(self.skippedLineIndices).union(indices)
+                        self.skippedLineIndices = merged.sorted()
+                        if !self.degradeMessages.contains(reason) {
+                            self.degradeMessages.append(reason)
+                        }
+
+                    case let .degraded(reason):
+                        if case .deviceNotEligible = reason {
+                            self.isDeviceNotEligibleDegrade = true
+                        } else {
+                            let message = reason.localizedMessage
+                            if !self.degradeMessages.contains(message) {
+                                self.degradeMessages.append(message)
+                            }
+                        }
+
+                    case let .finished(summary):
+                        self.lastSummary = summary
+                        if !summary.skippedLineIndices.isEmpty {
+                            self.skippedLineIndices = summary.skippedLineIndices
+                        }
+                        self.unlocatedFindings = summary.unlocatedFindings
+
+                        // 若本轮重跑无新增语义建议且跳过快速通道，仍同步最终合并集合确保清理旧语义项。
+                        if skipFastChannel, semanticBatch.isEmpty {
+                            let combined = Self.deduplicate(fastBatch)
+                            self.suggestions = combined
+                            self.document.apply(.replaceSuggestions(combined))
+                        }
+
+                        if self.suggestions.isEmpty, self.degradeMessages.isEmpty {
+                            self.stageMessage = "未发现敏感内容"
+                        } else {
+                            self.stageMessage = "检测完成（共 \(self.suggestions.count) 项，耗时 \(summary.durationMilliseconds) ms）"
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                self.stageMessage = "已取消分析"
+            } catch {
+                MosaLog.ui.error("assistant redaction pipeline failed: \(error.localizedDescription)")
+                self.degradeMessages.append("打码分析失败：\(error.localizedDescription)")
+                self.stageMessage = nil
+            }
+        }
+    }
+
+    /// 独立执行纯文本 OCR（当尚未运行 OCR 时供用户手动提取文本）。
+    public func runOCR() {
+        activeOCRTask?.cancel()
+        isRunningOCR = true
+
+        let image = document.frame.image
+        let cropRect = document.cropRect
+        let pipelineRef = pipeline
+
+        activeOCRTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isRunningOCR = false }
+            do {
+                let text: String
+                if let defaultPipeline = pipelineRef as? DefaultRedactionPipeline {
+                    text = try await defaultPipeline.recognizePlainText(in: image, cropRect: cropRect)
+                } else {
+                    text = try await VisionOCRService().recognizePlainText(
+                        in: image,
+                        cropRect: cropRect,
+                        languages: ["zh-Hans", "zh-Hant", "en-US"]
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                self.editableOCRText = text
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.stageMessage = "未识别到文字"
+                } else {
+                    self.stageMessage = "文字识别完成"
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                MosaLog.ui.error("assistant ocr failed: \(error.localizedDescription)")
+                self.degradeMessages.append("文字识别失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 切换指定建议的打码启用状态（经由 `DocumentEdit` 写入，支持撤销且跨重跑保留）。
+    public func toggleSuggestion(_ suggestionID: SuggestionID) {
+        guard let item = document.redaction(for: suggestionID) else { return }
+        document.apply(.setRedactionEnabled(item.id, !item.isEnabled))
+    }
+
+    /// 批量设置全部建议的启用状态（供侧栏「全选 / 全不选」按钮使用）。
+    public func setAllSuggestionsEnabled(_ enabled: Bool) {
+        for suggestion in suggestions {
+            guard let item = document.redaction(for: suggestion.id),
+                  item.isEnabled != enabled
+            else {
+                continue
+            }
+            document.apply(.setRedactionEnabled(item.id, enabled))
+        }
+    }
+
+    /// 查询指定建议在当前文档中的实时启用状态。
+    public func isSuggestionEnabled(_ suggestionID: SuggestionID) -> Bool {
+        document.redaction(for: suggestionID)?.isEnabled ?? false
+    }
+
+    /// 修改指定建议的打码样式（纯色块 / 马赛克 / 高斯模糊）。
+    public func setSuggestionStyle(_ suggestionID: SuggestionID, style: RedactionStyle) {
+        guard let item = document.redaction(for: suggestionID) else { return }
+        document.apply(.setRedactionStyle(item.id, style))
+    }
+
+    /// 查询指定建议当前的打码样式。
+    public func styleForSuggestion(_ suggestionID: SuggestionID) -> RedactionStyle {
+        document.redaction(for: suggestionID)?.style ?? settingsStore.settings.defaultRedactionStyle
+    }
+
+    /// 更新悬停高亮的打码建议，实时同步到左侧 `CanvasView`。
+    public func setHighlightedSuggestion(_ suggestionID: SuggestionID?) {
+        document.highlightedSuggestionID = suggestionID
+    }
+
+    /// 将当前预设与临时指令另存为新的用户 Prompt 预设模板。
+    @discardableResult
+    public func saveCurrentDirectiveAsPreset(name: String) -> PromptPreset? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+
+        let basePreset = presetStore.presets.first { $0.id == selectedPresetID }
+        let directive = customDirective.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let combinedBody: String
+        if let baseBody = basePreset?.body, !baseBody.isEmpty, !directive.isEmpty {
+            combinedBody = "\(baseBody)\n额外要求：\(directive)"
+        } else if !directive.isEmpty {
+            combinedBody = directive
+        } else {
+            combinedBody = basePreset?.body ?? ""
+        }
+
+        let categories = basePreset?.categories ?? [.personName, .phone, .email, .credential, .custom]
+        let created = PromptPreset(
+            name: trimmedName,
+            body: combinedBody,
+            categories: categories,
+            isBuiltIn: false
+        )
+        presetStore.add(created)
+        selectedPresetID = created.id
+        customDirective = ""
+        stageMessage = "已保存预设「\(trimmedName)」"
+        return created
+    }
+
+    /// 取消进行中的打码与 OCR 任务。
+    public func cancel() {
+        activeRedactionTask?.cancel()
+        activeRedactionTask = nil
+        activeOCRTask?.cancel()
+        activeOCRTask = nil
+        engineProbeTask?.cancel()
+        engineProbeTask = nil
+        isRunningRedaction = false
+        isRunningOCR = false
+    }
+
+    private static func deduplicate(_ list: [RedactionSuggestion]) -> [RedactionSuggestion] {
+        var seen: Set<SuggestionID> = []
+        var result: [RedactionSuggestion] = []
+        result.reserveCapacity(list.count)
+        for item in list {
+            if seen.insert(item.id).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+}

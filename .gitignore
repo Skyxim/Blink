@@ -3,6 +3,7 @@
 *.xcworkspace
 Derived/
 DerivedData/
+.derivedData/
 Tuist/.build/
 .build/
 xcuserdata/
