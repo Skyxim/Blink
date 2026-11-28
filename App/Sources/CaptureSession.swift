@@ -1,9 +1,9 @@
 import AppKit
-import MosaCanvas
-import MosaCapture
-import MosaCore
-import MosaRedaction
-import MosaUI
+import BlinkCanvas
+import BlinkCapture
+import BlinkCore
+import BlinkRedaction
+import BlinkUI
 
 /// 单次截图会话状态机协调器：权限检查 → 多屏并行定格 → 遮罩吸附与标注 → 导出/贴图/移交辅助窗口。
 @MainActor
@@ -69,13 +69,13 @@ final class CaptureSession {
     /// 触发一次截屏会话；若当前已有活动会话，先取消再重新开始。
     func triggerCapture() {
         if state != .idle {
-            MosaLog.capture.info("restarting active capture session")
+            BlinkLog.capture.info("restarting active capture session")
             cancel()
         }
 
         state = .checkingPermission
         if permissionChecker.screenCaptureStatus() != .authorized {
-            MosaLog.capture.notice("screen capture permission denied, presenting onboarding")
+            BlinkLog.capture.notice("screen capture permission denied, presenting onboarding")
             state = .onboarding
             onRequirePermission()
             state = .idle
@@ -92,17 +92,17 @@ final class CaptureSession {
                 let frames = try await capturer.captureAllDisplays(showsCursor: showsCursor)
                 try Task.checkCancellation()
                 guard !frames.isEmpty else {
-                    MosaLog.capture.error("capture returned empty frame list")
+                    BlinkLog.capture.error("capture returned empty frame list")
                     self.state = .idle
                     return
                 }
-                MosaLog.capture.info("captured \(frames.count) display(s), entering overlay selection")
+                BlinkLog.capture.info("captured \(frames.count) display(s), entering overlay selection")
                 self.presentOverlay(with: frames)
             } catch is CancellationError {
-                MosaLog.capture.debug("capture freeze task cancelled")
+                BlinkLog.capture.debug("capture freeze task cancelled")
                 self.state = .idle
             } catch {
-                MosaLog.capture.error("capture session failed: \(error.localizedDescription)")
+                BlinkLog.capture.error("capture session failed: \(error.localizedDescription)")
                 self.state = .idle
                 self.presentCaptureFailureAlert(error)
             }
@@ -112,7 +112,7 @@ final class CaptureSession {
     /// 屏幕配置变化时自动取消活动会话。
     func handleScreenParametersChanged() {
         if state != .idle {
-            MosaLog.capture.notice("display parameters changed during active session, cancelling")
+            BlinkLog.capture.notice("display parameters changed during active session, cancelling")
             cancel()
         }
     }
@@ -154,7 +154,7 @@ final class CaptureSession {
             self.activeOverlay = nil
             self.onRecordLastDocument(document)
             self.state = .idle
-            MosaLog.capture.info("capture session finished via copy")
+            BlinkLog.capture.info("capture session finished via copy")
         }
 
         overlay.onSaveCompleted = { [weak self] document, url in
@@ -163,7 +163,7 @@ final class CaptureSession {
             self.activeOverlay = nil
             self.onRecordLastDocument(document)
             self.state = .idle
-            MosaLog.capture.info("capture session finished via save (\(url?.lastPathComponent ?? "none"))")
+            BlinkLog.capture.info("capture session finished via save (\(url?.lastPathComponent ?? "none"))")
         }
 
         overlay.onPinRequested = { [weak self] document in
@@ -173,7 +173,7 @@ final class CaptureSession {
             self.onRecordLastDocument(document)
             self.onOpenPin(document)
             self.state = .idle
-            MosaLog.capture.info("capture session handed off to pin window")
+            BlinkLog.capture.info("capture session handed off to pin window")
         }
 
         overlay.onOpenAssistantRequested = { [weak self] payload in
@@ -183,14 +183,14 @@ final class CaptureSession {
             self.onRecordLastDocument(payload.document)
             self.onOpenAssistant(payload)
             self.state = .idle
-            MosaLog.capture.info("capture session handed off to assistant window")
+            BlinkLog.capture.info("capture session handed off to assistant window")
         }
 
         overlay.onCancelled = { [weak self] in
             guard let self else { return }
             self.activeOverlay = nil
             self.state = .idle
-            MosaLog.capture.debug("capture overlay cancelled by user")
+            BlinkLog.capture.debug("capture overlay cancelled by user")
         }
 
         activeOverlay = overlay

@@ -1,6 +1,6 @@
 # OCR 与本地 AI 打码管线
 
-本文定义 `MosaRedaction` 模块：Vision OCR、快速通道（视觉检测 + 结构化规则 + 自定义关键词）、语义通道（Foundation Models 自定义 Prompt，预留 MLX）、坐标反查、合并与降级。模块边界与总体架构见 [architecture.md](architecture.md)。
+本文定义 `BlinkRedaction` 模块：Vision OCR、快速通道（视觉检测 + 结构化规则 + 自定义关键词）、语义通道（Foundation Models 自定义 Prompt，预留 MLX）、坐标反查、合并与降级。模块边界与总体架构见 [architecture.md](architecture.md)。
 
 ## 1. 设计原则
 
@@ -141,9 +141,9 @@ public struct SemanticFinding: Sendable, Hashable {
 
 | 引擎 | 模块 | 阶段 |
 |------|------|------|
-| `FoundationModelsEngine` | `MosaRedaction` | Phase 2 |
-| `MLXTextEngine` | `MosaRedactionMLX` | Phase 4 |
-| `VisualRedactionEngine`（VLM，直接输出区域） | `MosaRedactionMLX` | 预留协议，输出区域需经裁剪、最小面积与 OCR 交叉校验后才可采纳 |
+| `FoundationModelsEngine` | `BlinkRedaction` | Phase 2 |
+| `MLXTextEngine` | `BlinkRedactionMLX` | Phase 4 |
+| `VisualRedactionEngine`（VLM，直接输出区域） | `BlinkRedactionMLX` | 预留协议，输出区域需经裁剪、最小面积与 OCR 交叉校验后才可采纳 |
 
 引擎选择顺序由设置决定，默认：Foundation Models → MLX（若已安装模型）→ 仅快速通道。
 
@@ -295,8 +295,8 @@ stateDiagram-v2
 
 ## 10. MLX 扩展预留（Phase 4）
 
-- `MosaRedactionMLX` 依赖 MLX Swift 的 LLM 推理库，实现 `SemanticRedactionEngine`：同样的 Prompt 组装与 JSON Schema 约束输出（解析失败重试 1 次，仍失败视为该块无结果），复用同一 Locator 与合并逻辑。
-- 模型管理：用户在设置页显式选择并下载量化模型（3–4B 级别，4bit），下载后校验 SHA-256，存放于 `Application Support/Mosa/Models/`；未下载时引擎报告 `.unavailable(.modelNotInstalled)`。
+- `BlinkRedactionMLX` 依赖 MLX Swift 的 LLM 推理库，实现 `SemanticRedactionEngine`：同样的 Prompt 组装与 JSON Schema 约束输出（解析失败重试 1 次，仍失败视为该块无结果），复用同一 Locator 与合并逻辑。
+- 模型管理：用户在设置页显式选择并下载量化模型（3–4B 级别，4bit），下载后校验 SHA-256，存放于 `Application Support/Blink/Models/`；未下载时引擎报告 `.unavailable(.modelNotInstalled)`。
 - 资源控制：推理前检查可用内存，空闲 5 分钟卸载模型权重。
 - VLM 视觉打码：`VisualRedactionEngine` 输入裁切图与 Prompt，输出候选区域；候选区域必须与 OCR 行或视觉检测结果相交才自动启用，否则仅作为未启用建议展示，防止视觉坐标幻觉直接生效。
 

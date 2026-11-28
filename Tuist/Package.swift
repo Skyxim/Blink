@@ -10,7 +10,7 @@ let packageSettings = PackageSettings(
 #endif
 
 let package = Package(
-    name: "MosaDependencies",
+    name: "BlinkDependencies",
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "2.25.0"),
         .package(url: "https://github.com/ml-explore/mlx-swift", from: "0.31.3"),

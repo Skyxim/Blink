@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mosa 本地与 CI 通用无证书打包脚本（ad-hoc 签名 -> DMG + SHA256SUMS）
+# Blink 本地与 CI 通用无证书打包脚本（ad-hoc 签名 -> DMG + SHA256SUMS）
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERSION=""
 OUTPUT_DIR="$REPO_ROOT/dist"
 APP_PATH=""
-SIGN_IDENTITY="${MOSA_SIGN_IDENTITY:--}"
+SIGN_IDENTITY="${BLINK_SIGN_IDENTITY:--}"
 
 usage() {
     cat <<'EOF'
@@ -18,8 +18,8 @@ usage() {
 选项:
   --version <ver>         指定产物版本号（默认从当前 Git tag 提取，或回退为 0.1.0）
   --output-dir <dir>      指定输出目录（默认: dist）
-  --app-path <path>       指定已构建的 Mosa.app 路径（未指定时自动执行 Release 构建）
-  --sign-identity <name>  指定签名身份（默认 "-" 即无证书 ad-hoc；本机可传 "Mosa Local CodeSign" 保持权限持久化）
+  --app-path <path>       指定已构建的 Blink.app 路径（未指定时自动执行 Release 构建）
+  --sign-identity <name>  指定签名身份（默认 "-" 即无证书 ad-hoc；本机可传 "Blink Local CodeSign" 保持权限持久化）
   -h, --help              显示帮助信息
 EOF
 }
@@ -71,7 +71,7 @@ if [[ "$OUTPUT_DIR" != /* ]]; then
     OUTPUT_DIR="$REPO_ROOT/$OUTPUT_DIR"
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mosa-package.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/blink-package.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -79,7 +79,7 @@ trap cleanup EXIT
 
 # 未传入 --app-path 时，自动使用 ad-hoc 签名执行 Release 构建
 if [[ -z "$APP_PATH" ]]; then
-    if [[ ! -d "$REPO_ROOT/Mosa.xcworkspace" ]]; then
+    if [[ ! -d "$REPO_ROOT/Blink.xcworkspace" ]]; then
         if [[ -f "$REPO_ROOT/Tuist/Package.swift" && ! -d "$REPO_ROOT/Tuist/.build" ]]; then
             echo "正在解析外部 SPM 依赖..."
             (cd "$REPO_ROOT" && tuist install)
@@ -96,12 +96,12 @@ if [[ -z "$APP_PATH" ]]; then
     fi
 
     DERIVED_DATA_DIR="$TMP_DIR/DerivedData"
-    echo "正在使用签名身份 (${SIGN_IDENTITY}) 构建 Release 版本 Mosa.app..."
+    echo "正在使用签名身份 (${SIGN_IDENTITY}) 构建 Release 版本 Blink.app..."
     (
         cd "$REPO_ROOT"
         xcodebuild build \
-            -workspace Mosa.xcworkspace \
-            -scheme Mosa \
+            -workspace Blink.xcworkspace \
+            -scheme Blink \
             -configuration Release \
             -destination "platform=macOS,arch=arm64" \
             -derivedDataPath "$DERIVED_DATA_DIR" \
@@ -112,24 +112,24 @@ if [[ -z "$APP_PATH" ]]; then
             CODE_SIGNING_REQUIRED=NO \
             ${EXTRA_XCODE_ARGS[@]+"${EXTRA_XCODE_ARGS[@]}"}
     )
-    APP_PATH="$DERIVED_DATA_DIR/Build/Products/Release/Mosa.app"
+    APP_PATH="$DERIVED_DATA_DIR/Build/Products/Release/Blink.app"
 fi
 
 if [[ ! -d "$APP_PATH" ]]; then
-    echo "error: Mosa.app not found at $APP_PATH" >&2
+    echo "error: Blink.app not found at $APP_PATH" >&2
     exit 1
 fi
 
 # 准备打包暂存目录（如传入外部 --app-path 且指定了非 ad-hoc 签名身份，则对暂存副本执行重签）
 STAGING_DIR="$TMP_DIR/staging"
 mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
-ditto "$APP_PATH" "$STAGING_DIR/Mosa.app"
-STAGED_APP="$STAGING_DIR/Mosa.app"
+ditto "$APP_PATH" "$STAGING_DIR/Blink.app"
+STAGED_APP="$STAGING_DIR/Blink.app"
 
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     CURRENT_SIGN_INFO="$(codesign -dvv "$STAGED_APP" 2>&1 || true)"
     if ! grep -q "^Authority=${SIGN_IDENTITY}$" <<<"$CURRENT_SIGN_INFO"; then
-        echo "正在使用本地签名身份 (${SIGN_IDENTITY}) 重签暂存 Mosa.app..."
+        echo "正在使用本地签名身份 (${SIGN_IDENTITY}) 重签暂存 Blink.app..."
         if [[ -d "$STAGED_APP/Contents/Frameworks" ]]; then
             find "$STAGED_APP/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' item; do
                 codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp=none "$item"
@@ -140,7 +140,7 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
 fi
 
 # 校验签名：默认 ad-hoc 模式严格确保无组织 TeamIdentifier 与外部证书；指定签名身份时校验完整性与证书主题匹配
-echo "正在校验 Mosa.app 签名信息..."
+echo "正在校验 Blink.app 签名信息..."
 codesign --verify --deep --strict "$STAGED_APP"
 SIGN_INFO="$(codesign -dvv "$STAGED_APP" 2>&1)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
@@ -164,7 +164,7 @@ else
     echo "签名校验通过：已使用指定签名身份 (${SIGN_IDENTITY})。"
 fi
 
-# 校验 MLX 着色器资源：确保 Mosa.app 内包含 mlx-swift 所需的 default.metallib
+# 校验 MLX 着色器资源：确保 Blink.app 内包含 mlx-swift 所需的 default.metallib
 echo "正在校验 MLX Metal 着色器资源 (default.metallib)..."
 METALLIB_PATH="$(find "$STAGED_APP" -name "default.metallib" -type f -print -quit)"
 if [[ -z "$METALLIB_PATH" || ! -s "$METALLIB_PATH" ]]; then
@@ -175,14 +175,14 @@ echo "MLX 资源校验通过：$METALLIB_PATH"
 
 ln -s /Applications "$STAGING_DIR/Applications"
 
-DMG_NAME="Mosa-${VERSION}-arm64.dmg"
+DMG_NAME="Blink-${VERSION}-arm64.dmg"
 DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
 
 rm -f "$DMG_PATH" "$OUTPUT_DIR/SHA256SUMS.txt"
 
 echo "正在生成 DMG: $DMG_NAME"
 hdiutil create \
-    -volname "Mosa" \
+    -volname "Blink" \
     -srcfolder "$STAGING_DIR" \
     -ov \
     -format UDZO \

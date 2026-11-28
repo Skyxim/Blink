@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       publish_homebrew_tap:
-        description: '发布完成后同步更新 Skyxim/homebrew-tap 中的 Casks/mosa.rb（预发布版本默认跳过）'
+        description: '发布完成后同步更新 Skyxim/homebrew-tap 中的 Casks/blink.rb（预发布版本默认跳过）'
         required: false
         default: true
         type: boolean
@@ -87,8 +87,8 @@ jobs:
       - name: 运行单元测试（ad-hoc 签名）
         run: |
           xcodebuild test \
-            -workspace Mosa.xcworkspace \
-            -scheme Mosa \
+            -workspace Blink.xcworkspace \
+            -scheme Blink \
             -destination 'platform=macOS,arch=arm64' \
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 60 \
@@ -103,7 +103,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag_name }}
-          name: Mosa ${{ steps.version.outputs.tag_name }}
+          name: Blink ${{ steps.version.outputs.tag_name }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           body: |
@@ -117,15 +117,15 @@ jobs:
 
             ```bash
             brew tap skyxim/tap
-            brew install --cask --no-quarantine mosa
+            brew install --cask --no-quarantine blink
             ```
 
             ### 手动下载 DMG 安装
 
-            首次运行若遇到 macOS Gatekeeper 安全提示，可将 `Mosa.app` 拖入 `/Applications` 后在终端执行以下命令解除隔离属性：
+            首次运行若遇到 macOS Gatekeeper 安全提示，可将 `Blink.app` 拖入 `/Applications` 后在终端执行以下命令解除隔离属性：
 
             ```bash
-            xattr -cr /Applications/Mosa.app
+            xattr -cr /Applications/Blink.app
             ```
 
             下载后可使用 `SHA256SUMS.txt` 校验压缩包完整性：
@@ -134,7 +134,7 @@ jobs:
             shasum -a 256 -c SHA256SUMS.txt
             ```
           files: |
-            dist/Mosa-${{ steps.version.outputs.version }}-arm64.dmg
+            dist/Blink-${{ steps.version.outputs.version }}-arm64.dmg
             dist/SHA256SUMS.txt
 
       - name: 检测可选发布密钥配置
@@ -182,7 +182,7 @@ jobs:
             exit 0
           fi
 
-          DMG_NAME="Mosa-${RELEASE_VERSION}-arm64.dmg"
+          DMG_NAME="Blink-${RELEASE_VERSION}-arm64.dmg"
           SHA_DMG="$(awk -v target="$DMG_NAME" '$2 == target {print $1}' dist/SHA256SUMS.txt)"
           if [[ -z "$SHA_DMG" ]]; then
             echo "error: sha256 for ${DMG_NAME} not found in dist/SHA256SUMS.txt" >&2
@@ -194,15 +194,15 @@ jobs:
           cd /tmp/homebrew-tap
 
           mkdir -p Casks
-          cat <<EOF > Casks/mosa.rb
-          cask "mosa" do
+          cat <<EOF > Casks/blink.rb
+          cask "blink" do
             arch arm: "arm64"
 
             version "${RELEASE_VERSION}"
             sha256 "${SHA_DMG}"
 
-            url "https://github.com/${RELEASE_REPO}/releases/download/v#{version}/Mosa-#{version}-#{arch}.dmg"
-            name "Mosa"
+            url "https://github.com/${RELEASE_REPO}/releases/download/v#{version}/Blink-#{version}-#{arch}.dmg"
+            name "Blink"
             desc "Native macOS screenshot, OCR, and local AI privacy redaction tool"
             homepage "https://github.com/${RELEASE_REPO}"
 
@@ -214,33 +214,33 @@ jobs:
             depends_on arch: :arm64
             depends_on macos: ">= :tahoe"
 
-            app "Mosa.app"
+            app "Blink.app"
 
             caveats <<~EOS
-              Mosa is open-source software (GPLv3) distributed with ad-hoc signing (not notarized by Apple).
+              Blink is open-source software (GPLv3) distributed with ad-hoc signing (not notarized by Apple).
               If macOS Gatekeeper blocks the first launch, run:
-                xattr -cr /Applications/Mosa.app
+                xattr -cr /Applications/Blink.app
               Or reinstall with:
-                brew reinstall --cask --no-quarantine skyxim/tap/mosa
+                brew reinstall --cask --no-quarantine skyxim/tap/blink
             EOS
 
             zap trash: [
-              "~/Library/Application Support/Mosa",
-              "~/Library/Caches/dev.mosa.app",
-              "~/Library/Preferences/dev.mosa.app.plist",
-              "~/Library/Saved Application State/dev.mosa.app.savedState",
+              "~/Library/Application Support/Blink",
+              "~/Library/Caches/dev.blink.app",
+              "~/Library/Preferences/dev.blink.app.plist",
+              "~/Library/Saved Application State/dev.blink.app.savedState",
             ]
           end
           EOF
 
-          ruby -c Casks/mosa.rb
+          ruby -c Casks/blink.rb
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Casks/mosa.rb
+          git add Casks/blink.rb
           if git diff --staged --quiet; then
-            echo "Casks/mosa.rb is already up to date, skipping commit."
+            echo "Casks/blink.rb is already up to date, skipping commit."
           else
-            git commit -m "chore: bump mosa to v${RELEASE_VERSION}"
+            git commit -m "chore: bump blink to v${RELEASE_VERSION}"
             git push origin main
           fi

@@ -1,6 +1,6 @@
 import AppKit
-import MosaCore
-import MosaUI
+import BlinkCore
+import BlinkUI
 
 /// 菜单栏状态图标与菜单控制器（纯 AppKit）。
 @MainActor
@@ -48,8 +48,8 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 
     private func configureStatusItem() {
         if let button = statusItem.button {
-            let icon = MosaBrandIcon.makeMenuBarIcon()
-            icon.accessibilityDescription = "Mosa"
+            let icon = BlinkBrandIcon.makeMenuBarIcon()
+            icon.accessibilityDescription = "Blink"
             button.image = icon
         }
 
@@ -70,7 +70,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         menu.addItem(makeItem(title: "权限检查…", action: #selector(handleOnboarding)))
         menu.addItem(makeItem(title: "设置…", action: #selector(handleSettings), keyEquivalent: ","))
         menu.addItem(.separator())
-        menu.addItem(makeItem(title: "退出 Mosa", action: #selector(handleQuit), keyEquivalent: "q"))
+        menu.addItem(makeItem(title: "退出 Blink", action: #selector(handleQuit), keyEquivalent: "q"))
 
         statusItem.menu = menu
     }

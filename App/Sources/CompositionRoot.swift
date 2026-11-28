@@ -1,10 +1,10 @@
 import AppKit
-import MosaCanvas
-import MosaCapture
-import MosaCore
-import MosaRedaction
-import MosaRedactionMLX
-import MosaUI
+import BlinkCanvas
+import BlinkCapture
+import BlinkCore
+import BlinkRedaction
+import BlinkRedactionMLX
+import BlinkUI
 
 /// 应用级依赖装配根（Composition Root）：统一管理核心服务、存储、多后端 AI 语义路由器与多窗口集合生命周期。
 @MainActor
@@ -147,10 +147,10 @@ final class CompositionRoot {
                     settings.pinHotKey = descriptor
                 }
             }
-            MosaLog.app.info("rebound hotkey \(action.rawValue) to \(descriptor.displayString)")
+            BlinkLog.app.info("rebound hotkey \(action.rawValue) to \(descriptor.displayString)")
             return nil
         } catch {
-            MosaLog.app.error("failed to rebind hotkey \(action.rawValue): \(error.localizedDescription)")
+            BlinkLog.app.error("failed to rebind hotkey \(action.rawValue): \(error.localizedDescription)")
             return error
         }
     }
@@ -173,8 +173,8 @@ final class CompositionRoot {
 
     /// 从系统剪贴板创建贴图窗口（对应 F3 全局快捷键）。
     func openPinFromClipboard() {
-        guard let image = MosaExportHelper.readPasteboardImage() else {
-            MosaLog.ui.info("no image available on pasteboard for pin action")
+        guard let image = BlinkExportHelper.readPasteboardImage() else {
+            BlinkLog.ui.info("no image available on pasteboard for pin action")
             NSSound.beep()
             return
         }

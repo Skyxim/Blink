@@ -1,6 +1,6 @@
-# Mosa 视觉重塑与界面工程规范（macOS 26/27 Liquid Glass）
+# Blink 视觉重塑与界面工程规范（macOS 26/27 Liquid Glass）
 
-本文定义 Mosa 在 **macOS 26.0+**（兼容 **macOS 27+** 交互增强）下的原生 **Liquid Glass** 视觉体系、布局尺寸、色彩令牌、状态反馈与组件重构方案，直接指导 `Modules/MosaUI` 与 `Modules/MosaCanvas` 的工程落地。
+本文定义 Blink 在 **macOS 26.0+**（兼容 **macOS 27+** 交互增强）下的原生 **Liquid Glass** 视觉体系、布局尺寸、色彩令牌、状态反馈与组件重构方案，直接指导 `Modules/BlinkUI` 与 `Modules/BlinkCanvas` 的工程落地。
 
 ---
 
@@ -30,9 +30,9 @@
 
 ## 1. 全局视觉令牌（Design Tokens）
 
-建议在 `Modules/MosaUI/Sources/Shared/MosaDesignTokens.swift` 中集中定义为常量枚举，供 AppKit 与 SwiftUI 共享。
+建议在 `Modules/BlinkUI/Sources/Shared/BlinkDesignTokens.swift` 中集中定义为常量枚举，供 AppKit 与 SwiftUI 共享。
 
-### 1.1 圆角体系（`MosaRadius`）
+### 1.1 圆角体系（`BlinkRadius`）
 
 所有非胶囊矩形均启用连续曲率圆角（AppKit：`layer.cornerCurve = .continuous`；SwiftUI：`RoundedRectangle(cornerRadius: r, style: .continuous)`）。
 
@@ -48,7 +48,7 @@
 | `badge` | `6pt` | 设置侧栏 `24×24pt` 彩色图标徽章、建议列表 `24×24pt` 敏感类别徽章、贴图窗口外框 |
 | `swatch` | `4pt` | 放大镜 `14×14pt` 实时取色预览色块 |
 
-### 1.2 玻璃材质选型与无障碍兜底（`MosaGlass`）
+### 1.2 玻璃材质选型与无障碍兜底（`BlinkGlass`）
 
 | 场景 | 首选原生实现（macOS 26+） | macOS 27+ 增强 | 降低透明度兜底（Reduce Transparency） |
 |------|--------------------------|---------------|--------------------------------------|
@@ -86,7 +86,7 @@ final class GlassPillHostView: NSView {
 }
 ```
 
-### 1.3 阴影层级（`MosaShadow`）
+### 1.3 阴影层级（`BlinkShadow`）
 
 注意 AppKit 默认左下原点下向下投影 `shadowOffset.height` 为负值；`isFlipped == true` 视图的 `CALayer` 若几何翻转则按实测视觉向下偏移统一校准。
 
@@ -97,7 +97,7 @@ final class GlassPillHostView: NSView {
 | `L3 · Pill` | 悬浮工具栏主条、二级条、Toast、缩放胶囊 | `.black` | `0.22` / `0.38` | `16pt` | `(0, -5)` | 由 `NSGlassEffectView` 自带光学高光边呈现 |
 | `L4 · Loupe` | 像素放大镜、浮动贴图窗口 | `.black` | `0.36` / `0.50` | `20pt` | `(0, -8)` | 外环 `1.0pt` `white 0.28` + 内环 `0.5pt` `black 0.35` |
 
-### 1.4 语义配色令牌（`MosaColor`）
+### 1.4 语义配色令牌（`BlinkColor`）
 
 | 语义角色 | 浅色模式（Light） | 深色模式（Dark） | 适用范围与克制原则 |
 |---------|------------------|-----------------|-------------------|
@@ -111,7 +111,7 @@ final class GlassPillHostView: NSView {
 | 画布工作台底色 `workbenchBg` | `#ECEEF2` | `#16171A` | 辅助窗口左侧 `NSScrollView` 背景，确保纯白网页截图与深色终端截图均边界分明 |
 | 卡片表面色 `cardSurface` | `#FFFFFF`（`alpha 0.82`） | `#FFFFFF`（`alpha 0.05`） | 设置页与辅助侧栏内的圆角分组卡片底色 |
 
-### 1.5 字体与排版阶梯（`MosaTypography`）
+### 1.5 字体与排版阶梯（`BlinkTypography`）
 
 | 层级 | 字族与 API | 字号 / 字重 | 用途 |
 |------|-----------|------------|------|
@@ -178,11 +178,11 @@ final class GlassPillHostView: NSView {
 ### 2.3 右侧分组卡片通用组件（`SettingsCard`）
 
 - 废弃默认局促的 `Form(.grouped)`，自定义 `SettingsCard` 与 `SettingsRow`：
-  - 外框：`RoundedRectangle(cornerRadius: 14, style: .continuous)`，填充 `MosaColor.cardSurface`，描边 `0.5pt` `Color.primary.opacity(0.08)`。
+  - 外框：`RoundedRectangle(cornerRadius: 14, style: .continuous)`，填充 `BlinkColor.cardSurface`，描边 `0.5pt` `Color.primary.opacity(0.08)`。
   - 行高与内边距：单行最小高度 `44pt`，内边距 `horizontal: 16pt, vertical: 10pt`；同行间分割线使用左侧缩进 `16pt` 的 `Divider().opacity(0.45)`。
 - **各分页核心布局细则**：
   1. **通用页**：
-     - **顶部状态摘要卡片**：左侧 `36×36pt` 应用徽标 + `"Mosa 极速截屏与隐私打码"`，右侧以键帽胶囊展示当前生效快捷键（如 ``截屏 `F1` `` · ``贴图 `F3` ``）。
+     - **顶部状态摘要卡片**：左侧 `36×36pt` 应用徽标 + `"Blink 极速截屏与隐私打码"`，右侧以键帽胶囊展示当前生效快捷键（如 ``截屏 `F1` `` · ``贴图 `F3` ``）。
      - **卡片 1「启动与快捷键」**：开机自启开关（`Toggle(.switch)`）；快捷键录制按钮改造成**键帽胶囊样式**（高 `26pt`，等宽字体，录制态描边脉冲高亮 `Color.accentColor` 并显示 `"按下新快捷键 (Esc 取消)"`；冲突时在行内下方展示 `exclamationmark.circle.fill` 红色提示与右侧紧凑 `"恢复默认"` 按钮）。
      - **卡片 2「截图与导出」**：包含鼠标指针开关、默认保存格式（`PNG / JPEG / HEIC` 分段选择）、默认保存路径（`folder.fill` 图标 + 中间截断路径 + `"更改…"` 按钮）、默认文本打码样式选择。
   2. **打码规则页**：
@@ -207,7 +207,7 @@ final class GlassPillHostView: NSView {
      - **卡片 3「Prompt 预设工作区」**：总高 `280pt`，内嵌左右双栏（左 `190pt` 圆角预设列表，默认项带金色 `star.fill` 与 `"默认"` 微标；右栏编辑卡片中，「重点关注类别」从局促复选框升级为**流式可点按胶囊芯片组 `CategoryChipGrid`**，选中态填充 `accentColor.opacity(0.16)` + `accentColor` 文字）。
   4. **权限页（同步对齐 `PermissionOnboardingWindowController`）**：
      - **顶部状态摘要卡片**：`screenStatus == .authorized` 时展示绿色盾牌 `"核心权限已就绪，可随时按快捷键截屏"`；未授权时展示琥珀色盾牌 `"请先授予屏幕录制权限以启用截屏与打码"`。
-     - **分组权限卡片**：每项左侧配 `32×32pt` 浅底图标（`record.circle` / `cursorarrow.rays`），右侧已授权显示绿色 `"已授权"` 胶囊（`checkmark.circle.fill`），未授权显示 `"请求授权"`（`.borderedProminent`）与 `"系统设置…"`（`.bordered`），底部固定单行温和提示 `"授予屏幕录制权限后，macOS 可能需要重启 Mosa 方可生效"`。
+     - **分组权限卡片**：每项左侧配 `32×32pt` 浅底图标（`record.circle` / `cursorarrow.rays`），右侧已授权显示绿色 `"已授权"` 胶囊（`checkmark.circle.fill`），未授权显示 `"请求授权"`（`.borderedProminent`）与 `"系统设置…"`（`.bordered`），底部固定单行温和提示 `"授予屏幕录制权限后，macOS 可能需要重启 Blink 方可生效"`。
 
 ---
 
@@ -376,12 +376,12 @@ final class GlassPillHostView: NSView {
 
 - **窗口壳配置**：
   - 默认尺寸 `1180 × 740pt`，最小尺寸 `900 × 560pt`，`toolbarStyle = .unified`。
-  - 主标题 `window.title = "Mosa 辅助编辑"`，副标题动态显示裁切像素尺寸 `window.subtitle = "\(Int(document.cropRect.rect.width)) × \(Int(document.cropRect.rect.height)) px"`（随裁切撤销自动更新）。
+  - 主标题 `window.title = "Blink 辅助编辑"`，副标题动态显示裁切像素尺寸 `window.subtitle = "\(Int(document.cropRect.rect.width)) × \(Int(document.cropRect.rect.height)) px"`（随裁切撤销自动更新）。
 - **彻底重构 `NSToolbar`（告别 10 格拥挤分段与老旧 `NSPopUpButton`）**：
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●  Mosa 辅助编辑  │ [↖│□│○│↗│✎│▦│T│①]  (●) [•│●│⬤]  [↶│↷]     [✨ AI打码] [📌][↓][复制][◫] │
+│ ● ● ●  Blink 辅助编辑  │ [↖│□│○│↗│✎│▦│T│①]  (●) [•│●│⬤]  [↶│↷]     [✨ AI打码] [📌][↓][复制][◫] │
 │        1280 × 800 px │                                                                │
 ├───────────────────────────────────────────────────────────┬────────────────────────────┤
 │                                                           │  [ 隐私打码 (5) │ OCR 文本 ]│
@@ -401,22 +401,22 @@ final class GlassPillHostView: NSView {
 
 | 工具栏项 ID | 控件形态 | 精确视觉与交互定义 |
 |------------|---------|-------------------|
-| `mosa.assistant.tools` | 8 格 `NSSegmentedControl`（`.selectOne`） | 合并 3 个打码工具为第 6 格「打码笔」：`[cursorarrow, rectangle, circle, arrow.up.right, scribble.variable, checkerboard.rectangle, textformat, 1.circle]`，每格宽 `32pt`，告别 10 格挤压 |
-| `mosa.assistant.style` | 动态属性组（颜色圆点弹出钮 + 紧凑粗细/样式分段） | **非打码工具时**：显示 `28×28pt` 自定义 `ColorDotToolbarButton`（中心 `16×16pt` 当前颜色圆点，点击弹出 `204×42pt` `NSPopover` 横排 8 色圆点选择）+ 4 格紧凑 `NSSegmentedControl`（使用直径 `3/5/8/11pt` 实心圆点模板图标表示细/标准/粗/特粗）；**选中「打码笔」时**：自动切换为 3 格打码样式 `NSSegmentedControl`（`[马赛克 | 模糊 | 纯色]`）；**选中「选择」工具时**：禁用或弱化样式控件 |
-| `mosa.assistant.history` | 2 格 `NSToolbarItemGroup` | `arrow.uturn.backward` / `arrow.uturn.forward`，实时绑定 `undoManager.canUndo` / `canRedo` 更新 `isEnabled` |
+| `blink.assistant.tools` | 8 格 `NSSegmentedControl`（`.selectOne`） | 合并 3 个打码工具为第 6 格「打码笔」：`[cursorarrow, rectangle, circle, arrow.up.right, scribble.variable, checkerboard.rectangle, textformat, 1.circle]`，每格宽 `32pt`，告别 10 格挤压 |
+| `blink.assistant.style` | 动态属性组（颜色圆点弹出钮 + 紧凑粗细/样式分段） | **非打码工具时**：显示 `28×28pt` 自定义 `ColorDotToolbarButton`（中心 `16×16pt` 当前颜色圆点，点击弹出 `204×42pt` `NSPopover` 横排 8 色圆点选择）+ 4 格紧凑 `NSSegmentedControl`（使用直径 `3/5/8/11pt` 实心圆点模板图标表示细/标准/粗/特粗）；**选中「打码笔」时**：自动切换为 3 格打码样式 `NSSegmentedControl`（`[马赛克 | 模糊 | 纯色]`）；**选中「选择」工具时**：禁用或弱化样式控件 |
+| `blink.assistant.history` | 2 格 `NSToolbarItemGroup` | `arrow.uturn.backward` / `arrow.uturn.forward`，实时绑定 `undoManager.canUndo` / `canRedo` 更新 `isEnabled` |
 | `.flexibleSpace` | 弹性间距 | 将绘制工具与右侧输出动作自然分离 |
-| `mosa.assistant.redact` | 强调动作按钮 | `NSMenuToolbarItem`（图标 `wand.and.sparkles` + 标题 `"AI 打码"`，主点击触发 `runRedaction(skipFastChannel: false)`，下拉箭头快速切换预设） |
-| `mosa.assistant.pin` | 图标按钮 | `pin`，将当前文档转为置顶贴图 |
-| `mosa.assistant.save` | 图标按钮 | `square.and.arrow.down`，弹出保存面板 |
-| `mosa.assistant.copy` | 主强调胶囊按钮 | `NSButton`（`bezelStyle = .toolbar`，`bezelColor = .controlAccentColor`，图标 `doc.on.doc` + `"复制"`），点击后图标短暂变为 `checkmark` `"已复制"`（`1.5s`）给予即时正向反馈 |
-| `mosa.assistant.inspector` | 侧栏折叠开关 | `sidebar.right`，调用 `splitViewController.toggleSidebar(nil)` 折叠/展开右侧检查器 |
+| `blink.assistant.redact` | 强调动作按钮 | `NSMenuToolbarItem`（图标 `wand.and.sparkles` + 标题 `"AI 打码"`，主点击触发 `runRedaction(skipFastChannel: false)`，下拉箭头快速切换预设） |
+| `blink.assistant.pin` | 图标按钮 | `pin`，将当前文档转为置顶贴图 |
+| `blink.assistant.save` | 图标按钮 | `square.and.arrow.down`，弹出保存面板 |
+| `blink.assistant.copy` | 主强调胶囊按钮 | `NSButton`（`bezelStyle = .toolbar`，`bezelColor = .controlAccentColor`，图标 `doc.on.doc` + `"复制"`），点击后图标短暂变为 `checkmark` `"已复制"`（`1.5s`）给予即时正向反馈 |
+| `blink.assistant.inspector` | 侧栏折叠开关 | `sidebar.right`，调用 `splitViewController.toggleSidebar(nil)` 折叠/展开右侧检查器 |
 
 ### 5.2 左侧画布工作台与悬浮缩放胶囊（纯 AppKit）
 
 1. **中性工作台背景与画布边界投影**：
-   - `AssistantCanvasContainerViewController` 的根视图与 `scrollView.backgroundColor` 统一设为自适应动态颜色 `MosaColor.workbenchBg`（浅色 `#ECEEF2`，深色 `#16171A`）。
+   - `AssistantCanvasContainerViewController` 的根视图与 `scrollView.backgroundColor` 统一设为自适应动态颜色 `BlinkColor.workbenchBg`（浅色 `#ECEEF2`，深色 `#16171A`）。
    - 在 `CanvasView.draw(_:)`（当 `displayCropOnly == true` 时）：
-     - 先填充 `MosaColor.workbenchBg`（取代原先与纯白截图融为一体的 `windowBackgroundColor`）。
+     - 先填充 `BlinkColor.workbenchBg`（取代原先与纯白截图融为一体的 `windowBackgroundColor`）。
      - 在绘制 `imageToDraw` 前，在 `displayRect` 底部绘制柔和纸张投影（`context.setShadow(offset: CGSize(width: 0, height: 6), blur: 18, color: NSColor.black.withAlphaComponent(0.22).cgColor)` 填充等大底块），并在图像外沿绘制 `0.5pt` `NSColor.separatorColor.withAlphaComponent(0.45)` 细边框。
      - 若图像含透明通道，在 `displayRect` 内先铺绘 `8×8pt` 极浅棋盘格（浅色 `#FFFFFF / #F3F4F6`，深色 `#1F2024 / #26282D`）。
 2. **底部悬浮缩放百分比胶囊（`CanvasZoomBarView`）**：
@@ -442,7 +442,7 @@ final class GlassPillHostView: NSView {
 外层 `VStack(spacing: 12)`，水平内边距 `12pt`，底部内边距 `12pt`：
 
 1. **卡片 A：AI 打码策略卡片（`AIStrategyCard`）**
-   - 容器：`RoundedRectangle(cornerRadius: 12, style: .continuous)`，填充 `MosaColor.cardSurface`，描边 `0.5pt` `Color.primary.opacity(0.08)`，内边距 `12pt`，内部纵向间距 `8pt`。
+   - 容器：`RoundedRectangle(cornerRadius: 12, style: .continuous)`，填充 `BlinkColor.cardSurface`，描边 `0.5pt` `Color.primary.opacity(0.08)`，内边距 `12pt`，内部纵向间距 `8pt`。
    - 标题栏：左侧 `wand.and.sparkles`（`Color.indigo`）+ `"AI 打码策略"`（`13pt semibold`），右侧紧凑图标按钮 `bookmark`（Tooltip `"将当前指令另存为预设"`，点击弹出保存预设 `popover`）。
    - 预设选择行：`LabeledContent("预设")` + 右侧紧凑菜单 `Picker`。
    - 临时指令框：`TextField("补充临时要求，如：隐藏所有金额与内部代号", text: $session.customDirective, axis: .vertical)`，`lineLimit(2...3)`，自定义圆角背景（`cornerRadius: 8pt`，填充 `Color.primary.opacity(0.04)`，`0.5pt` 细描边，字号 `12pt`）。

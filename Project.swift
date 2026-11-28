@@ -1,70 +1,70 @@
 import ProjectDescription
 import ProjectDescriptionHelpers
 
-// MARK: - 模块目标定义（Phase 4 的 MosaRedactionMLX 将在此处扩展）
+// MARK: - 模块目标定义（Phase 4 的 BlinkRedactionMLX 将在此处扩展）
 
-let mosaCore = MosaModule.framework(
-    name: "MosaCore",
+let blinkCore = BlinkModule.framework(
+    name: "BlinkCore",
     mainActorDefault: false,
     dependencies: [
         .sdk(name: "Security", type: .framework),
     ]
 )
 
-let mosaCoreTests = MosaModule.unitTests(
-    for: "MosaCore",
+let blinkCoreTests = BlinkModule.unitTests(
+    for: "BlinkCore",
     mainActorDefault: false
 )
 
-let mosaCapture = MosaModule.framework(
-    name: "MosaCapture",
+let blinkCapture = BlinkModule.framework(
+    name: "BlinkCapture",
     mainActorDefault: false,
     dependencies: [
-        .target(name: "MosaCore"),
+        .target(name: "BlinkCore"),
         .sdk(name: "ScreenCaptureKit", type: .framework),
         .sdk(name: "Carbon", type: .framework),
         .sdk(name: "ApplicationServices", type: .framework),
     ]
 )
 
-let mosaCanvas = MosaModule.framework(
-    name: "MosaCanvas",
+let blinkCanvas = BlinkModule.framework(
+    name: "BlinkCanvas",
     mainActorDefault: true,
     dependencies: [
-        .target(name: "MosaCore"),
+        .target(name: "BlinkCore"),
         .sdk(name: "CoreImage", type: .framework),
         .sdk(name: "Metal", type: .framework),
         .sdk(name: "UniformTypeIdentifiers", type: .framework),
     ]
 )
 
-let mosaCanvasTests = MosaModule.unitTests(
-    for: "MosaCanvas",
+let blinkCanvasTests = BlinkModule.unitTests(
+    for: "BlinkCanvas",
     mainActorDefault: true
 )
 
-let mosaRedaction = MosaModule.framework(
-    name: "MosaRedaction",
+let blinkRedaction = BlinkModule.framework(
+    name: "BlinkRedaction",
     mainActorDefault: false,
     dependencies: [
-        .target(name: "MosaCore"),
+        .target(name: "BlinkCore"),
         .sdk(name: "Vision", type: .framework),
         .sdk(name: "NaturalLanguage", type: .framework),
         .sdk(name: "FoundationModels", type: .framework),
     ]
 )
 
-let mosaRedactionTests = MosaModule.unitTests(
-    for: "MosaRedaction",
+let blinkRedactionTests = BlinkModule.unitTests(
+    for: "BlinkRedaction",
     mainActorDefault: false
 )
 
-let mosaRedactionMLX = MosaModule.framework(
-    name: "MosaRedactionMLX",
+let blinkRedactionMLX = BlinkModule.framework(
+    name: "BlinkRedactionMLX",
     mainActorDefault: false,
     dependencies: [
-        .target(name: "MosaCore"),
-        .target(name: "MosaRedaction"),
+        .target(name: "BlinkCore"),
+        .target(name: "BlinkRedaction"),
         .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLX"),
@@ -72,58 +72,58 @@ let mosaRedactionMLX = MosaModule.framework(
     ]
 )
 
-let mosaRedactionMLXTests = MosaModule.unitTests(
-    for: "MosaRedactionMLX",
+let blinkRedactionMLXTests = BlinkModule.unitTests(
+    for: "BlinkRedactionMLX",
     mainActorDefault: false,
     dependencies: [
-        .target(name: "MosaCore"),
-        .target(name: "MosaRedaction"),
+        .target(name: "BlinkCore"),
+        .target(name: "BlinkRedaction"),
     ]
 )
 
-let mosaUI = MosaModule.framework(
-    name: "MosaUI",
+let blinkUI = BlinkModule.framework(
+    name: "BlinkUI",
     mainActorDefault: true,
     dependencies: [
-        .target(name: "MosaCore"),
-        .target(name: "MosaCapture"),
-        .target(name: "MosaCanvas"),
-        .target(name: "MosaRedaction"),
+        .target(name: "BlinkCore"),
+        .target(name: "BlinkCapture"),
+        .target(name: "BlinkCanvas"),
+        .target(name: "BlinkRedaction"),
         .sdk(name: "ServiceManagement", type: .framework),
         .sdk(name: "UniformTypeIdentifiers", type: .framework),
         .sdk(name: "QuartzCore", type: .framework),
     ]
 )
 
-let mosaApp: Target = .target(
-    name: "Mosa",
+let blinkApp: Target = .target(
+    name: "Blink",
     destinations: .macOS,
     product: .app,
-    bundleId: MosaModule.bundlePrefix,
-    deploymentTargets: MosaModule.deploymentTarget,
+    bundleId: BlinkModule.bundlePrefix,
+    deploymentTargets: BlinkModule.deploymentTarget,
     infoPlist: .extendingDefault(with: [
-        "CFBundleDisplayName": "Mosa",
+        "CFBundleDisplayName": "Blink",
         "LSApplicationCategoryType": "public.app-category.utilities",
         "LSUIElement": true,
         "LSMinimumSystemVersion": "26.0",
-        "NSHumanReadableCopyright": "Mosa",
+        "NSHumanReadableCopyright": "Blink",
     ]),
     sources: ["App/Sources/**"],
     resources: ["App/Resources/**"],
-    entitlements: .file(path: "App/Mosa.entitlements"),
+    entitlements: .file(path: "App/Blink.entitlements"),
     dependencies: [
-        .target(name: "MosaCore"),
-        .target(name: "MosaCapture"),
-        .target(name: "MosaCanvas"),
-        .target(name: "MosaRedaction"),
-        .target(name: "MosaRedactionMLX"),
-        .target(name: "MosaUI"),
+        .target(name: "BlinkCore"),
+        .target(name: "BlinkCapture"),
+        .target(name: "BlinkCanvas"),
+        .target(name: "BlinkRedaction"),
+        .target(name: "BlinkRedactionMLX"),
+        .target(name: "BlinkUI"),
     ],
     settings: .settings(
-        base: MosaModule.baseSettings(mainActorDefault: true).merging([
+        base: BlinkModule.baseSettings(mainActorDefault: true).merging([
             "ENABLE_HARDENED_RUNTIME": "YES",
             "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
-            "PRODUCT_NAME": "Mosa",
+            "PRODUCT_NAME": "Blink",
             "MARKETING_VERSION": "0.1.0",
             "CURRENT_PROJECT_VERSION": "1",
         ]) { _, new in new }
@@ -133,36 +133,36 @@ let mosaApp: Target = .target(
 // MARK: - 工程定义
 
 let project = Project(
-    name: "Mosa",
+    name: "Blink",
     options: .options(
         defaultKnownRegions: ["zh-Hans", "en"],
         developmentRegion: "zh-Hans"
     ),
     targets: [
-        mosaApp,
-        mosaUI,
-        mosaCanvas,
-        mosaCapture,
-        mosaRedaction,
-        mosaRedactionMLX,
-        mosaCore,
-        mosaCoreTests,
-        mosaCanvasTests,
-        mosaRedactionTests,
-        mosaRedactionMLXTests,
+        blinkApp,
+        blinkUI,
+        blinkCanvas,
+        blinkCapture,
+        blinkRedaction,
+        blinkRedactionMLX,
+        blinkCore,
+        blinkCoreTests,
+        blinkCanvasTests,
+        blinkRedactionTests,
+        blinkRedactionMLXTests,
     ],
     schemes: [
         .scheme(
-            name: "Mosa",
+            name: "Blink",
             shared: true,
-            buildAction: .buildAction(targets: ["Mosa"]),
+            buildAction: .buildAction(targets: ["Blink"]),
             testAction: .targets([
-                "MosaCoreTests",
-                "MosaCanvasTests",
-                "MosaRedactionTests",
-                "MosaRedactionMLXTests",
+                "BlinkCoreTests",
+                "BlinkCanvasTests",
+                "BlinkRedactionTests",
+                "BlinkRedactionMLXTests",
             ]),
-            runAction: .runAction(executable: "Mosa")
+            runAction: .runAction(executable: "Blink")
         ),
     ]
 )

@@ -1,5 +1,5 @@
 import AppKit
-import MosaCore
+import BlinkCore
 
 /// AppKit 生命周期代理：装配依赖、挂载菜单栏、注册全局快捷键、预热屏幕缓存与监听显示器变更。
 @MainActor
@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { await capturer.prewarm() }
         }
 
-        MosaLog.app.info("mosa launched")
+        BlinkLog.app.info("blink launched")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.root.captureSession.triggerCapture()
             }
         } catch {
-            MosaLog.app.error("failed to register capture hotkey: \(error.localizedDescription)")
+            BlinkLog.app.error("failed to register capture hotkey: \(error.localizedDescription)")
         }
 
         do {
@@ -80,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.root.openPinFromClipboard()
             }
         } catch {
-            MosaLog.app.error("failed to register pin clipboard hotkey: \(error.localizedDescription)")
+            BlinkLog.app.error("failed to register pin clipboard hotkey: \(error.localizedDescription)")
         }
     }
 

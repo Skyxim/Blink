@@ -1,11 +1,11 @@
 # 打码语义层架构设计：纯文本关系图与内容/AI 双层消费
 
-本文档定义 Mosa 下一代结构化打码管线的核心架构：底层以**纯文本空间关系图（`ScreenTextGraph`）**只记录文本节点、视觉节点与上下左右四向紧密度边（**不做任何内容分析**），上层通过**最紧边优先深度递归**同时赋能两路消费：
+本文档定义 Blink 下一代结构化打码管线的核心架构：底层以**纯文本空间关系图（`ScreenTextGraph`）**只记录文本节点、视觉节点与上下左右四向紧密度边（**不做任何内容分析**），上层通过**最紧边优先深度递归**同时赋能两路消费：
 
 1. **内容分析与规则通道**：在纯图之上叠加正则、NER、字段词表、地理分级与公共实体守卫，借助图的邻接与跨行续接关系完成三档证据仲裁；
 2. **AI 推理通道**：直接利用纯图还原带空间关系的自然文本格式（`AIProjection`）喂给 AI，并在 AI 返回后继续依托图关系完成邻域容错回查、关系联动、同屏实体传播与多行像素反投影。
 
-适用范围：`Modules/MosaRedaction`、`Modules/MosaRedactionMLX`、`Modules/MosaUI` 的版面感知、快速通道、语义决策与结果收敛链路。
+适用范围：`Modules/BlinkRedaction`、`Modules/BlinkRedactionMLX`、`Modules/BlinkUI` 的版面感知、快速通道、语义决策与结果收敛链路。
 
 ---
 
@@ -46,33 +46,33 @@ flowchart TD
 
 ### 1.2 痛点一：OCR 结构残缺与硬归类翻车
 
-- **单行多 KV 粘连**：`parseInlineKeyValue`（[ScreenLayoutAnalyzer.swift](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/ScreenLayoutAnalyzer.swift#L989-L1027)）只按首个冒号切分，`姓名: 张三  手机号: 138...` 会把 `手机号:` 吞入第一个值节点中一起打码。
-- **同行双内联框误配**：`["姓名: 张三", "手机号: 138..."]` 落入跨框 KV（[L951-L980](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/ScreenLayoutAnalyzer.swift#L951-L980)），左框整串被当键名导致 `张三` 漏打、`手机号:` 反被打码。
-- **4 框双列 KV 与上下堆叠表单被表格吞并**：`tryDetectTable` 排在 KV 前且只排除 2 段行（[L565-L591](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/ScreenLayoutAnalyzer.swift#L565-L591)），导致首行标签成表头、其余各行标签沦为数据单元格被整列打码。
+- **单行多 KV 粘连**：`parseInlineKeyValue`（[ScreenLayoutAnalyzer.swift](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/ScreenLayoutAnalyzer.swift#L989-L1027)）只按首个冒号切分，`姓名: 张三  手机号: 138...` 会把 `手机号:` 吞入第一个值节点中一起打码。
+- **同行双内联框误配**：`["姓名: 张三", "手机号: 138..."]` 落入跨框 KV（[L951-L980](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/ScreenLayoutAnalyzer.swift#L951-L980)），左框整串被当键名导致 `张三` 漏打、`手机号:` 反被打码。
+- **4 框双列 KV 与上下堆叠表单被表格吞并**：`tryDetectTable` 排在 KV 前且只排除 2 段行（[L565-L591](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/ScreenLayoutAnalyzer.swift#L565-L591)），导致首行标签成表头、其余各行标签沦为数据单元格被整列打码。
 - **跨行折断破坏语义**：表单长地址折成两行、聊天气泡折成多行、表格单元格折行时，现有管线以单条 `OCRLine` 为原子单位，上行缺门牌、下行丢标签，规则与 AI 都只能看到残缺片段。
 
 ### 1.3 痛点二：快速通道「无语境的二元强打码」（远不止地区）
 
 | 误打类型 | 现状根因 | 典型翻车样例 |
 |---|---|---|
-| 宏观地名 | `NaturalLanguageNERDetector` 把所有 `NLTag.placeName` 映射为 `.address` 并 `isEnabled = true`（[L79-L112](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/NaturalLanguageNERDetector.swift#L79-L112)） | `United States`、`California`、`中国`、`广东省`、`上海` |
+| 宏观地名 | `NaturalLanguageNERDetector` 把所有 `NLTag.placeName` 映射为 `.address` 并 `isEnabled = true`（[L79-L112](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/NaturalLanguageNERDetector.swift#L79-L112)） | `United States`、`California`、`中国`、`广东省`、`上海` |
 | 公共品牌与软件 | `NLTagger(.organizationName)` 无公共实体豁免，直接 `isEnabled = true` | `Apple`、`GitHub`、`微信`、`支付宝`、`招商银行`、`OpenAI` |
-| 开发高熵符号 | `credential.high-entropy` 对任意 ≥20 字符高熵串强打（[RuleRedactionEngine.swift L320-L361](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/RuleRedactionEngine.swift#L320-L361)） | 40 位 Git Commit SHA、UUID、TraceID、前端 bundle hash |
-| 巧合 Luhn 数字 | `financial.bank-card` 无语境校验，仅过 Luhn 即强打（[L448-L463](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/RuleRedactionEngine.swift#L448-L463)） | 13–19 位快递单号、订单号、交易流水号 |
-| 空值占位与子串词表 | `StructuredFastMatcher` 用 `normalized.contains` 且无空值过滤（[L171-L187](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/StructuredFastMatcher.swift#L171-L187)） | `IP地址: 10.0.0.1`（被判地址）、`邮件主题: 周报`、`手机型号: iPhone 16`、`姓名: 未填写`、`薪资: 面议` |
+| 开发高熵符号 | `credential.high-entropy` 对任意 ≥20 字符高熵串强打（[RuleRedactionEngine.swift L320-L361](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/RuleRedactionEngine.swift#L320-L361)） | 40 位 Git Commit SHA、UUID、TraceID、前端 bundle hash |
+| 巧合 Luhn 数字 | `financial.bank-card` 无语境校验，仅过 Luhn 即强打（[L448-L463](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/RuleRedactionEngine.swift#L448-L463)） | 13–19 位快递单号、订单号、交易流水号 |
+| 空值占位与子串词表 | `StructuredFastMatcher` 用 `normalized.contains` 且无空值过滤（[L171-L187](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/StructuredFastMatcher.swift#L171-L187)） | `IP地址: 10.0.0.1`（被判地址）、`邮件主题: 周报`、`手机型号: iPhone 16`、`姓名: 未填写`、`薪资: 面议` |
 | 特殊 IP | `ip.v4` 未区分回环/通配/子网掩码/公共 DNS | `127.0.0.1`、`0.0.0.0`、`255.255.255.0`、`8.8.8.8` |
 
 ### 1.4 痛点三：AI 协议不可用与通道割裂
 
-- **自造 DSL + 字母密码表**：要求模型理解 `{N3:项目}(H1)`、`[L F1]` 并记忆 11 个单字母代码（[StructuredPromptSerializer.swift L9-L162](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/StructuredPromptSerializer.swift#L9-L162)），且段落按词切出上百个 `N*` 编号。
-- **推理预算与约束缺失**：OpenAI 兼容路径硬编码 `includeResponseFormat: false`、`maxTokensOverride: 128`（[OpenAICompatibleEngine.swift L276-L286](file:///Users/frost/codes/swift/Mosa/Modules/MosaRedaction/Sources/OpenAICompatibleEngine.swift#L276-L286)），思考模型耗尽预算后 `content` 为空；`CompactDecisionParser` 仅认正则 ID，任何轻微格式漂移全部静默丢弃。
+- **自造 DSL + 字母密码表**：要求模型理解 `{N3:项目}(H1)`、`[L F1]` 并记忆 11 个单字母代码（[StructuredPromptSerializer.swift L9-L162](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/StructuredPromptSerializer.swift#L9-L162)），且段落按词切出上百个 `N*` 编号。
+- **推理预算与约束缺失**：OpenAI 兼容路径硬编码 `includeResponseFormat: false`、`maxTokensOverride: 128`（[OpenAICompatibleEngine.swift L276-L286](file:///Users/frost/codes/swift/Blink/Modules/BlinkRedaction/Sources/OpenAICompatibleEngine.swift#L276-L286)），思考模型耗尽预算后 `content` 为空；`CompactDecisionParser` 仅认正则 ID，任何轻微格式漂移全部静默丢弃。
 - **快慢通道割裂**：快速通道误打后，AI 即使看懂整页语境也无权降级；同一实体在页面重复出现时缺乏同屏一致性补全。
 
 ---
 
 ## 2. 业内调研与架构原则
 
-- **截图工具现状**：CleanShot X / Shottr / Black Out 偏向手动打码；macshot / BlurData / TopSecret / ScreenLex 以扁平实体规则或基础 NER 为主，均未在结构层面隔离「字段标签」与「字段值」，这是 Mosa 的核心差异化空间。
+- **截图工具现状**：CleanShot X / Shottr / Black Out 偏向手动打码；macshot / BlurData / TopSecret / ScreenLex 以扁平实体规则或基础 NER 为主，均未在结构层面隔离「字段标签」与「字段值」，这是 Blink 的核心差异化空间。
 - **PII 语境增强与地理口径**：
   - Microsoft Presidio 采用「识别器基础分 + 上下文词增分 + 放行/拒绝表」替代无语境强打；
   - HIPAA Safe Harbor（45 CFR §164.514(b)(2)）明确国家与州本身无需移除；结合截图分享习惯，单独出现的国家/州/省/城市默认不打码，含街道门牌的完整住址整段打码。

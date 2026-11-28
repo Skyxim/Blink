@@ -1,8 +1,8 @@
 import ProjectDescription
 
-/// Mosa 工程共享的默认构建参数与目标工厂。
-public enum MosaModule {
-    public static let bundlePrefix = "dev.mosa.app"
+/// Blink 工程共享的默认构建参数与目标工厂。
+public enum BlinkModule {
+    public static let bundlePrefix = "dev.blink.app"
     public static let deploymentTarget: DeploymentTargets = .macOS("26.0")
 
     /// 通用 Swift 6 与 arm64 构建设置。

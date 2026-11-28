@@ -1,6 +1,6 @@
-# Mosa
+# Blink
 
-面向 macOS 的原生极速截屏与本地 AI 隐私打码工具，全部截屏、OCR 与本地推理均在本机完成。
+面向 macOS 26 的原生极速截屏与贴图软件，内置 Liquid Glass 交互、Apple Vision OCR 与可选智能隐私打码。
 
 ## 核心特性
 
@@ -8,7 +8,7 @@
 - **Apple Vision OCR**：基于 `RecognizeTextRequest` 提取文本并保留词级与行级精确包围盒，兼顾文字识别复制与打码区域反查定位。
 - **多后端本地 AI 自定义 Prompt 打码**：
   - **快速通道毫秒级保底**：视觉检测（人脸、二维码/条码）、结构化规则（手机号、邮箱、证件号、银行卡、IP、API Key/Token）、`NLTagger` 离线命名实体识别（人名、机构、地名，国行设备可用）以及自定义关键词/正则。
-  - **多引擎语义通道路由**：支持 **Apple Foundation Models**（macOS 26+ `@Generable` 结构化输出）、**内嵌 MLX 离线小模型**（基于 `mlx-swift-lm` 与 `MosaRedactionMLX` 模块，支持在设置页一键下载、切换与卸载 4-bit 量化模型，并支持镜像地址配置与空闲自动卸载）以及 **OpenAI 兼容本地/自托管端点**（预设 Ollama、LM Studio 与自定义端点，API Key 加密存储于系统 Keychain）。支持自动优先或手动指定后端，以及多套预设模板与临时自然语言指令即时重跑；模型仅返回行号与原文，由 Vision 词级坐标精准反查定位，杜绝坐标幻觉。
+  - **多引擎语义通道路由**：支持 **Apple Foundation Models**（macOS 26+ `@Generable` 结构化输出）、**内嵌 MLX 离线小模型**（基于 `mlx-swift-lm` 与 `BlinkRedactionMLX` 模块，支持在设置页一键下载、切换与卸载 4-bit 量化模型，并支持镜像地址配置与空闲自动卸载）以及 **OpenAI 兼容本地/自托管端点**（预设 Ollama、LM Studio 与自定义端点，API Key 加密存储于系统 Keychain）。支持自动优先或手动指定后端，以及多套预设模板与临时自然语言指令即时重跑；模型仅返回行号与原文，由 Vision 词级坐标精准反查定位，杜绝坐标幻觉。
 - **贴图与辅助编辑工作台**：支持截屏直接贴图置顶（Pin）；需要深度处理时可从悬浮工具栏一键转入辅助编辑工作台，共享同一文档实例与撤销历史，支持缩放画布、打码建议逐项勾选与悬停联动高亮、切换预设/修改 Prompt 重跑及 OCR 文本校对复制。
 - **全原生 AppKit + Liquid Glass 设置体验**：菜单栏常驻（`LSUIElement`）、全屏遮罩、放大镜、矢量画布（Core Image Metal 渲染）及辅助窗口壳均由 AppKit 构建；设置窗口与权限引导采用 macOS 26+ 原生 `NavigationSplitView` 侧栏与 Liquid Glass 分组卡片设计。
 
@@ -33,12 +33,12 @@
 仓库根目录提供 `justfile` 封装常用开发流程：
 
 - `just install`：解析并安装 `Tuist/Package.swift` 声明的外部 SPM 依赖（`tuist install`）
-- `just setup`：一键拉取外部依赖并生成 `Mosa.xcworkspace`（`tuist install && tuist generate --no-open`）
-- `just generate`：仅重新生成 `Mosa.xcworkspace`（不自动打开 Xcode）
+- `just setup`：一键拉取外部依赖并生成 `Blink.xcworkspace`（`tuist install && tuist generate --no-open`）
+- `just generate`：仅重新生成 `Blink.xcworkspace`（不自动打开 Xcode）
 - `just build` / `just build-release`：使用 ad-hoc 签名构建 Debug / Release 版本
 - `just test`：生成工程并运行全部单元测试（含 60 秒单测超时限制）
 - `just package [version] [output_dir]`：执行 Release 构建、校验签名与 `default.metallib` 资源并打包无证书 DMG 与 `SHA256SUMS.txt`（默认版本 `0.1.0`，输出至 `dist/`）
-- `just setup-local-sign` / `just package-local [version]`：在本机登录钥匙串初始化个人自签名证书并用其本地签名打包（仅存本机不入库，解决本地反复替换 `Mosa.app` 后录屏/辅助功能权限失效问题）
+- `just setup-local-sign` / `just package-local [version]`：在本机登录钥匙串初始化个人自签名证书并用其本地签名打包（仅存本机不入库，解决本地反复替换 `Blink.app` 后录屏/辅助功能权限失效问题）
 - `just clean`：清理生成工程、构建缓存与 `dist/` 产物
 
 ### 手动生成工程与运行单元测试
@@ -56,12 +56,12 @@ tuist generate --no-open
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-生成完成后可使用 `open Mosa.xcworkspace` 打开工程，或直接使用命令行运行单元测试（包含 `MosaCoreTests`、`MosaCanvasTests`、`MosaRedactionTests` 与 `MosaRedactionMLXTests`）：
+生成完成后可使用 `open Blink.xcworkspace` 打开工程，或直接使用命令行运行单元测试（包含 `BlinkCoreTests`、`BlinkCanvasTests`、`BlinkRedactionTests` 与 `BlinkRedactionMLXTests`）：
 
 ```bash
 xcodebuild test \
-  -workspace Mosa.xcworkspace \
-  -scheme Mosa \
+  -workspace Blink.xcworkspace \
+  -scheme Blink \
   -destination 'platform=macOS,arch=arm64' \
   -test-timeouts-enabled YES \
   -default-test-execution-time-allowance 60 \
@@ -72,7 +72,7 @@ xcodebuild test \
 
 ### 本地无证书打包
 
-使用仓库自带脚本可生成面向 `arm64` 的 DMG 镜像与 SHA-256 校验文件，并自动校验 `Mosa.app` 仅包含 ad-hoc 签名及内置 MLX `default.metallib` 着色器库：
+使用仓库自带脚本可生成面向 `arm64` 的 DMG 镜像与 SHA-256 校验文件，并自动校验 `Blink.app` 仅包含 ad-hoc 签名及内置 MLX `default.metallib` 着色器库：
 
 ```bash
 ./scripts/package-dmg.sh --version <ver>
@@ -80,7 +80,7 @@ xcodebuild test \
 
 产物默认输出至 `dist/` 目录，包含：
 
-- `dist/Mosa-<ver>-arm64.dmg`
+- `dist/Blink-<ver>-arm64.dmg`
 - `dist/SHA256SUMS.txt`
 
 ## 开源分发安装与首次运行说明
@@ -93,16 +93,16 @@ xcodebuild test \
 
 ```bash
 brew tap skyxim/tap
-brew install --cask --no-quarantine mosa
+brew install --cask --no-quarantine blink
 ```
 
 后续更新：
 
 ```bash
-brew upgrade --cask mosa
+brew upgrade --cask blink
 ```
 
-> Release 工作流（`.github/workflows/release.yml`）支持通过 `PROTON_PASS_PAT`（读取 `pass://Env/ci/HOMEBREW_TAP_TOKEN`）或仓库 Secret `HOMEBREW_TAP_TOKEN` 自动推送正式版 `Casks/mosa.rb` 更新；预发布标签（含 `-`，如 `v0.2.0-preview`）会自动标记为 Pre-release 且跳过覆写稳定版 Cask。
+> Release 工作流（`.github/workflows/release.yml`）支持通过 `PROTON_PASS_PAT`（读取 `pass://Env/ci/HOMEBREW_TAP_TOKEN`）或仓库 Secret `HOMEBREW_TAP_TOKEN` 自动推送正式版 `Casks/blink.rb` 更新；预发布标签（含 `-`，如 `v0.2.0-preview`）会自动标记为 Pre-release 且跳过覆写稳定版 Cask。
 
 ### 手动下载安装包
 
@@ -112,10 +112,10 @@ brew upgrade --cask mosa
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-将 `Mosa.app` 拖入 `/Applications` 后，若首次启动遇到 macOS Gatekeeper 安全提示，可在终端执行以下命令解除隔离属性后重新打开：
+将 `Blink.app` 拖入 `/Applications` 后，若首次启动遇到 macOS Gatekeeper 安全提示，可在终端执行以下命令解除隔离属性后重新打开：
 
 ```bash
-xattr -cr /Applications/Mosa.app
+xattr -cr /Applications/Blink.app
 ```
 
 ## 开源协议

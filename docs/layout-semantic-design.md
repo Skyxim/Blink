@@ -1,6 +1,6 @@
 # 图像结构语义保留与亚秒级候选节点决策架构设计
 
-本文面向 `MosaCore`、`MosaRedaction`、`MosaRedactionMLX` 与 `MosaUI` 模块，围绕两个核心架构命题给出可直接工程落地的统一设计：
+本文面向 `BlinkCore`、`BlinkRedaction`、`BlinkRedactionMLX` 与 `BlinkUI` 模块，围绕两个核心架构命题给出可直接工程落地的统一设计：
 
 1. **输入侧保留二维图像结构语义**：改变将 OCR 压平为一维 `[0] ...` 纯文本的做法，提取分栏区域、表格行列、键值表单、聊天气泡对齐角色、字号层级以及人脸头像/二维码空间绑定关系，构建确定性的屏幕场景图 `ScreenSceneGraph`。
 2. **输出侧以「候选节点批量决策」替代「慢速自回归原文生成」**：彻底抛弃让模型逐字抄写 `exactText` 与生成数百 Token 冗长 JSON 的慢路径，以**统一的细粒度候选节点集合 + 统一的节点决策协议（`SemanticDecisionEngine`）**作为唯一核心抽象，使本地小模型（Apple Foundation Models / MLX）与可选云端决策端点（OpenAI `/v1/decisions`、Gemini `gemini-decision-1` 等）共享同一套中间表示与 O(1) 像素反查器，稳定实现**端到端 ≤ 1 秒出结果**。
@@ -154,12 +154,12 @@ Vision 原始文本行 + 人脸/条码框
 
 ### 3.2 Swift 6 `Sendable` 核心数据结构定义
 
-以下类型定义于 `MosaRedaction`（纯值类型、严格 `Sendable`、零特定云厂商耦合）：
+以下类型定义于 `BlinkRedaction`（纯值类型、严格 `Sendable`、零特定云厂商耦合）：
 
 ```swift
 import CoreGraphics
 import Foundation
-import MosaCore
+import BlinkCore
 
 // MARK: - 候选节点唯一标识
 
@@ -377,7 +377,7 @@ public enum SemanticDecisionEvent: Sendable, Equatable {
 
 ```mermaid
 flowchart LR
-    subgraph Core["MosaRedaction 核心抽象层（零厂商耦合）"]
+    subgraph Core["BlinkRedaction 核心抽象层（零厂商耦合）"]
         SG["ScreenSceneGraph\n+ RedactionCandidateNode 集合\n(N0..Nk / F1..Fm / B1..Bj)"]
         DE["SemanticDecisionEngine 协议\n输入: SemanticDecisionInput\n输出: [NodeDecision]"]
         RL["NodeDecisionResolver\nO(1) 字典反查 PixelRect\n+ 置信度分层合并"]
@@ -405,7 +405,7 @@ flowchart LR
 ```
 
 **解耦与异常回退说明**：
-- 核心模块 `MosaRedaction` 的主流程（`DefaultRedactionPipeline` → `NodeDecisionResolver` → `RedactionMerger`）完全不感知底层究竟是本地 1.7B 模型输出了 `"N3:p"`，还是可选云端 Decisions API 返回了 `choice` 概率分布。
+- 核心模块 `BlinkRedaction` 的主流程（`DefaultRedactionPipeline` → `NodeDecisionResolver` → `RedactionMerger`）完全不感知底层究竟是本地 1.7B 模型输出了 `"N3:p"`，还是可选云端 Decisions API 返回了 `choice` 概率分布。
 - 若当前首选策略不可用、超时或触发安全护栏，`SemanticEngineRouter` 按用户配置的降级链平级回退，最坏情况保底保留 T3 阶段已上屏的快速通道结果（`< 160 ms`），绝不阻塞截图复制或导出。
 
 ---
@@ -472,10 +472,10 @@ struct CompactNodeDecisionsDTO: Sendable {
 
 #### 4.2.2 MLX 进阶演进评估：KV-Cache 共享 + 单 Token Logit 并行判别
 
-对于 `MosaRedactionMLX` 内嵌的 `Qwen3-1.7B-4bit` 模型，后续还可进一步消除串行自回归解码，演进至本地零生成判别：
+对于 `BlinkRedactionMLX` 内嵌的 `Qwen3-1.7B-4bit` 模型，后续还可进一步消除串行自回归解码，演进至本地零生成判别：
 
 - **原理**：先对共享的 MCSN 场景上下文执行一次 Prefill 得到冻结的 `KVCache`（约 `110 ms`）；随后将待判节点 `N0..Nk` 构造为固定短后缀 `"Evaluate [Ni]: sensitive? Answer Y or N:"` 组成 Batch（`batchSize = 32`），复用共享 `KVCache` 执行**单步前向传播（1 Forward Step，0 自回归循环）**，直接取词表 `"Y"` 与 `"N"` 的对数几率计算校准概率 $P_i = \sigma(\text{logit}_Y - \text{logit}_N)$。
-- **收益与边界评估**：在 M2/M3/M4 Pro 统一内存上，32 个候选节点的单步并行打分耗时仅 **`60–120 ms`**，总推理可压进 **`250 ms`** 且天然产出连续置信度分数；唯一工程代价是 `mlx-swift-lm` 高层 `ChatSession` 未直接暴露分叉 Prefix Cache Batch 接口，需直接调用底层 `LLMModel.callAsFunction(_:cache:)` 实现。因此推荐 **Phase A 先上 `N3:p` 极简短串输出（已达 350–550 ms），Phase B/C 按需在 `MosaRedactionMLX` 增加单步 Logit Scorer**。
+- **收益与边界评估**：在 M2/M3/M4 Pro 统一内存上，32 个候选节点的单步并行打分耗时仅 **`60–120 ms`**，总推理可压进 **`250 ms`** 且天然产出连续置信度分数；唯一工程代价是 `mlx-swift-lm` 高层 `ChatSession` 未直接暴露分叉 Prefix Cache Batch 接口，需直接调用底层 `LLMModel.callAsFunction(_:cache:)` 实现。因此推荐 **Phase A 先上 `N3:p` 极简短串输出（已达 350–550 ms），Phase B/C 按需在 `BlinkRedactionMLX` 增加单步 Logit Scorer**。
 
 ### 4.3 可选云端路径：Decisions API 零输出 Token 并行判别（150–300 ms 闭环）
 
@@ -563,22 +563,22 @@ flowchart LR
 
 - **目标**：在不引入任何外部网络依赖的前提下，完成 `ScreenLayoutAnalyzer` 版面解析、`CandidateSpanTokenizer` 细粒度切分与 `SemanticDecisionEngine` 统一协议，将 Apple Foundation Models、内嵌 MLX 与 OpenAI 兼容端点全部切换至 `N3:p,F1:v,@T1.C3:f` 极简节点决策模式，端到端耗时压入 **≤ 1 秒**。
 - **精确涉及文件清单**：
-  - **新增** `Modules/MosaRedaction/Sources/ScreenSceneGraph.swift`：定义 `ScreenSceneGraph`、`ScreenRegion`、`LayoutBlock`、`TableBlock`、`ChatBubbleBlock`、`KeyValueRowBlock`、`RedactionCandidateNode`、`NodeDecision` 与 `SemanticDecisionEngine` 协议。
-  - **新增** `Modules/MosaRedaction/Sources/ScreenLayoutAnalyzer.swift`：实现递归 X-Y 分栏切分、栏内阅读顺序编号、字号层级、同行 KV 识别、二维表格轨道聚类、聊天气泡左右推断与 `F1`/`B1` 视觉锚点空间绑定（目标 `< 5 ms`，`> 400` 行超密日志自动走线性快速降级路径守住 `< 15 ms`）。
-  - **新增** `Modules/MosaRedaction/Sources/CandidateSpanTokenizer.swift`：基于 `NLTokenizer` 与标点/专名凝聚规则生成确定性 `N0..Nk` 候选节点及预计算 `PixelRect`。
-  - **新增** `Modules/MosaRedaction/Sources/StructuredPromptSerializer.swift`：实现 MCSN-Node 超紧凑序列化器、`SceneGraphChunker` 结构边界分片（含 Sticky Table Header）与紧凑决策码解析器 `CompactDecisionParser`（同时向下兼容旧 JSON 响应以防极端自定义模型回退）。
-  - **新增** `Modules/MosaRedaction/Sources/NodeDecisionResolver.swift`：实现 O(1) 节点查表、表格列展开（强制保表头）、`.keep` 双重门禁与大面积熔断保护。
-  - **修改** `Modules/MosaRedaction/Sources/VisionOCRService.swift`：透出 macOS 26 `RecognizedTextObservation.isTitle` / `shouldWrapToNextLine` 元数据，对接分栏感知阅读顺序。
-  - **修改** `Modules/MosaRedaction/Sources/DefaultRedactionPipeline.swift`：阶段一构建并缓存 `ScreenSceneGraph`（辅助窗口修改 Prompt 重跑时零成本直接复用缓存图），阶段二统一调度 `SemanticDecisionEngine` 与 `NodeDecisionResolver`。
-  - **修改** `Modules/MosaRedaction/Sources/FoundationModelsEngine.swift`、`OpenAICompatibleEngine.swift` 及 `Modules/MosaRedactionMLX/Sources/MLXTextEngine.swift`：替换为极简 ID 决策输出 Schema 与 `maxOutputTokens = 128` 快速配置。
-  - **新增测试** `Modules/MosaRedaction/Tests/ScreenLayoutAnalyzerTests.swift` 与 `NodeDecisionPipelineTests.swift`：验证五大场景结构提取准确性、`< 15 ms` 性能基准、O(1) 反查零漏检、列级保表头以及高敏不可豁免红线。
+  - **新增** `Modules/BlinkRedaction/Sources/ScreenSceneGraph.swift`：定义 `ScreenSceneGraph`、`ScreenRegion`、`LayoutBlock`、`TableBlock`、`ChatBubbleBlock`、`KeyValueRowBlock`、`RedactionCandidateNode`、`NodeDecision` 与 `SemanticDecisionEngine` 协议。
+  - **新增** `Modules/BlinkRedaction/Sources/ScreenLayoutAnalyzer.swift`：实现递归 X-Y 分栏切分、栏内阅读顺序编号、字号层级、同行 KV 识别、二维表格轨道聚类、聊天气泡左右推断与 `F1`/`B1` 视觉锚点空间绑定（目标 `< 5 ms`，`> 400` 行超密日志自动走线性快速降级路径守住 `< 15 ms`）。
+  - **新增** `Modules/BlinkRedaction/Sources/CandidateSpanTokenizer.swift`：基于 `NLTokenizer` 与标点/专名凝聚规则生成确定性 `N0..Nk` 候选节点及预计算 `PixelRect`。
+  - **新增** `Modules/BlinkRedaction/Sources/StructuredPromptSerializer.swift`：实现 MCSN-Node 超紧凑序列化器、`SceneGraphChunker` 结构边界分片（含 Sticky Table Header）与紧凑决策码解析器 `CompactDecisionParser`（同时向下兼容旧 JSON 响应以防极端自定义模型回退）。
+  - **新增** `Modules/BlinkRedaction/Sources/NodeDecisionResolver.swift`：实现 O(1) 节点查表、表格列展开（强制保表头）、`.keep` 双重门禁与大面积熔断保护。
+  - **修改** `Modules/BlinkRedaction/Sources/VisionOCRService.swift`：透出 macOS 26 `RecognizedTextObservation.isTitle` / `shouldWrapToNextLine` 元数据，对接分栏感知阅读顺序。
+  - **修改** `Modules/BlinkRedaction/Sources/DefaultRedactionPipeline.swift`：阶段一构建并缓存 `ScreenSceneGraph`（辅助窗口修改 Prompt 重跑时零成本直接复用缓存图），阶段二统一调度 `SemanticDecisionEngine` 与 `NodeDecisionResolver`。
+  - **修改** `Modules/BlinkRedaction/Sources/FoundationModelsEngine.swift`、`OpenAICompatibleEngine.swift` 及 `Modules/BlinkRedactionMLX/Sources/MLXTextEngine.swift`：替换为极简 ID 决策输出 Schema 与 `maxOutputTokens = 128` 快速配置。
+  - **新增测试** `Modules/BlinkRedaction/Tests/ScreenLayoutAnalyzerTests.swift` 与 `NodeDecisionPipelineTests.swift`：验证五大场景结构提取准确性、`< 15 ms` 性能基准、O(1) 反查零漏检、列级保表头以及高敏不可豁免红线。
 
 ### Phase 2：本机高敏预脱敏 Set-of-Mark + 可选云端 Decisions API / MLX 单步 Logit 扩展
 
 - **目标**：以零核心耦合的可插拔适配器形式，补齐非人脸卡通头像/图形槽位感知、OpenAI `/v1/decisions` 与 Gemini `gemini-decision-1` 零输出 Token 并行决策，以及可选的复杂合并单元格局部 `RecognizeDocumentsRequest` 精化。
 - **精确涉及文件清单**：
-  - **新增** `Modules/MosaRedaction/Sources/LocalPreRedactionGate.swift`：实现高敏 `⟦Rn⟧` 像素纯黑实心预抹除断言与 `SoMImageAnnotator` 半透明角标缩略图渲染（含聊天气泡头像槽位 `.graphicAnchor` `G1..Gm` 几何提取）。
-  - **新增** `Modules/MosaRedaction/Sources/OpenAIDecisionsEngine.swift` 与 `GeminiDecisionsEngine.swift`：基于纯 `URLSession` 实现 `SemanticDecisionEngine` 可选策略（`POST /v1/decisions` 与 `gemini-decision-1` 批量 `questions` 映射及置信度阈值分层），不向 `MosaCore` 注入任何厂商 SDK。
-  - **新增（按需）** `Modules/MosaRedaction/Sources/VisionDocumentTableRefiner.swift`：仅对高歧义跨行合并表格局部 `regionOfInterest` 调用 `RecognizeDocumentsRequest`（强制 `minimumTextHeightFraction = 0.0`、`useLanguageCorrection = false`）。
-  - **修改** `Modules/MosaCore/Sources/SettingsModels.swift`、`Modules/MosaRedaction/Sources/SemanticEngineRouter.swift` 与 `Modules/MosaUI/Sources/Settings/SettingsWindowController.swift`：在 `AIEnginePreference` / 端点设置中增加可选 Decisions API 模式配置与置信度灵敏度滑块。
-  - **修改（可选进阶）** `Modules/MosaRedactionMLX/Sources/MLXTextEngine.swift`：探索共享 Prefix `KVCache` 的批量单步 `Y/N` Logit 打分器，将端侧离线推理进一步推向 `< 300 ms`。
+  - **新增** `Modules/BlinkRedaction/Sources/LocalPreRedactionGate.swift`：实现高敏 `⟦Rn⟧` 像素纯黑实心预抹除断言与 `SoMImageAnnotator` 半透明角标缩略图渲染（含聊天气泡头像槽位 `.graphicAnchor` `G1..Gm` 几何提取）。
+  - **新增** `Modules/BlinkRedaction/Sources/OpenAIDecisionsEngine.swift` 与 `GeminiDecisionsEngine.swift`：基于纯 `URLSession` 实现 `SemanticDecisionEngine` 可选策略（`POST /v1/decisions` 与 `gemini-decision-1` 批量 `questions` 映射及置信度阈值分层），不向 `BlinkCore` 注入任何厂商 SDK。
+  - **新增（按需）** `Modules/BlinkRedaction/Sources/VisionDocumentTableRefiner.swift`：仅对高歧义跨行合并表格局部 `regionOfInterest` 调用 `RecognizeDocumentsRequest`（强制 `minimumTextHeightFraction = 0.0`、`useLanguageCorrection = false`）。
+  - **修改** `Modules/BlinkCore/Sources/SettingsModels.swift`、`Modules/BlinkRedaction/Sources/SemanticEngineRouter.swift` 与 `Modules/BlinkUI/Sources/Settings/SettingsWindowController.swift`：在 `AIEnginePreference` / 端点设置中增加可选 Decisions API 模式配置与置信度灵敏度滑块。
+  - **修改（可选进阶）** `Modules/BlinkRedactionMLX/Sources/MLXTextEngine.swift`：探索共享 Prefix `KVCache` 的批量单步 `Y/N` Logit 打分器，将端侧离线推理进一步推向 `< 300 ms`。

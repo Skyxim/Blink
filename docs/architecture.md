@@ -1,6 +1,6 @@
-# Mosa 架构与模块设计
+# Blink 架构与模块设计
 
-Mosa 是原生 macOS 截图工具：全局快捷键触发的极速定格截屏、窗口/元素吸附、像素放大镜、轻量标注与贴图，以及基于 Apple Vision 与本地大模型的一键隐私打码。本文是工程落地的总览设计；OCR 与 AI 打码管线细节见 [redaction-pipeline.md](redaction-pipeline.md)。
+Blink 是原生 macOS 截图工具：全局快捷键触发的极速定格截屏、窗口/元素吸附、像素放大镜、轻量标注与贴图，以及基于 Apple Vision 与本地大模型的一键隐私打码。本文是工程落地的总览设计；OCR 与 AI 打码管线细节见 [redaction-pipeline.md](redaction-pipeline.md)。
 
 ## 1. 目标与约束
 
@@ -38,7 +38,7 @@ flowchart LR
         CI["Core Image + Metal"]
     end
 
-    subgraph App["Mosa.app（LSUIElement）"]
+    subgraph App["Blink.app（LSUIElement）"]
         Menu["菜单栏 / 快捷键"]
         Session["CaptureSession 协调器"]
         Overlay["定格遮罩 + 放大镜 + 悬浮工具栏"]
@@ -75,35 +75,35 @@ flowchart LR
 
 | 目标 | 产物类型 | 依赖 | 职责 |
 |------|----------|------|------|
-| `Mosa` | `.app` | `MosaUI`、`MosaCapture`、`MosaCanvas`、`MosaRedaction`、`MosaCore` | 入口、组合根（依赖装配）、菜单栏、快捷键注册、`CaptureSession` 协调、窗口生命周期 |
-| `MosaUI` | `.staticFramework` | `MosaCanvas`、`MosaCapture`、`MosaRedaction`、`MosaCore` | 定格遮罩、放大镜、悬浮工具栏、贴图窗口、辅助窗口壳；SwiftUI 设置/引导/侧栏 |
-| `MosaCanvas` | `.staticFramework` | `MosaCore` | `CaptureDocument`、标注模型、编辑命令与撤销、工具控制器、`CanvasView`、`DocumentRenderer`（Core Image Metal）、导出 |
-| `MosaCapture` | `.staticFramework` | `MosaCore` | ScreenCaptureKit 多屏定格、窗口列表与 Z 序、AX 元素吸附、权限检测、Carbon 快捷键封装 |
-| `MosaRedaction` | `.staticFramework` | `MosaCore` | OCR、视觉检测、规则引擎、Foundation Models 语义引擎、定位反查、合并与降级编排 |
-| `MosaRedactionMLX` | `.staticFramework` | `MosaRedaction`、`MosaCore`、MLX Swift（SPM） | MLX 语义引擎与模型管理（Phase 4 引入，隔离重型依赖） |
-| `MosaCore` | `.staticFramework` | 无 | 领域模型、坐标空间与几何、检测协议、设置模型与持久化协议、日志 |
-| `MosaCoreTests` | `.unitTests` | `MosaCore` | 几何换算、设置编解码 |
-| `MosaCanvasTests` | `.unitTests` | `MosaCanvas` | 编辑命令/撤销、命中测试、渲染尺寸与扁平化 |
-| `MosaRedactionTests` | `.unitTests` | `MosaRedaction` | 规则校验器、定位反查、合并去重；基于真实图片夹具的 OCR→打码端到端用例 |
+| `Blink` | `.app` | `BlinkUI`、`BlinkCapture`、`BlinkCanvas`、`BlinkRedaction`、`BlinkCore` | 入口、组合根（依赖装配）、菜单栏、快捷键注册、`CaptureSession` 协调、窗口生命周期 |
+| `BlinkUI` | `.staticFramework` | `BlinkCanvas`、`BlinkCapture`、`BlinkRedaction`、`BlinkCore` | 定格遮罩、放大镜、悬浮工具栏、贴图窗口、辅助窗口壳；SwiftUI 设置/引导/侧栏 |
+| `BlinkCanvas` | `.staticFramework` | `BlinkCore` | `CaptureDocument`、标注模型、编辑命令与撤销、工具控制器、`CanvasView`、`DocumentRenderer`（Core Image Metal）、导出 |
+| `BlinkCapture` | `.staticFramework` | `BlinkCore` | ScreenCaptureKit 多屏定格、窗口列表与 Z 序、AX 元素吸附、权限检测、Carbon 快捷键封装 |
+| `BlinkRedaction` | `.staticFramework` | `BlinkCore` | OCR、视觉检测、规则引擎、Foundation Models 语义引擎、定位反查、合并与降级编排 |
+| `BlinkRedactionMLX` | `.staticFramework` | `BlinkRedaction`、`BlinkCore`、MLX Swift（SPM） | MLX 语义引擎与模型管理（Phase 4 引入，隔离重型依赖） |
+| `BlinkCore` | `.staticFramework` | 无 | 领域模型、坐标空间与几何、检测协议、设置模型与持久化协议、日志 |
+| `BlinkCoreTests` | `.unitTests` | `BlinkCore` | 几何换算、设置编解码 |
+| `BlinkCanvasTests` | `.unitTests` | `BlinkCanvas` | 编辑命令/撤销、命中测试、渲染尺寸与扁平化 |
+| `BlinkRedactionTests` | `.unitTests` | `BlinkRedaction` | 规则校验器、定位反查、合并去重；基于真实图片夹具的 OCR→打码端到端用例 |
 
 约束：
 
-- `MosaCanvas`、`MosaCapture`、`MosaRedaction` 三者互不依赖，只通过 `MosaCore` 中的类型交换数据，由 `MosaUI` 与 App 编排。
-- 只有 `MosaUI` 与 `Mosa` 可以 `import SwiftUI`；`MosaCanvas` 只依赖 AppKit/Core Image/Metal；`MosaRedaction` 与 `MosaCapture` 不依赖任何 UI 框架（`MosaCapture` 的权限引导 UI 位于 `MosaUI`）。
-- `MosaRedactionMLX` 只被 App 组合根引用并注册到引擎注册表，其余模块对其无感知。
+- `BlinkCanvas`、`BlinkCapture`、`BlinkRedaction` 三者互不依赖，只通过 `BlinkCore` 中的类型交换数据，由 `BlinkUI` 与 App 编排。
+- 只有 `BlinkUI` 与 `Blink` 可以 `import SwiftUI`；`BlinkCanvas` 只依赖 AppKit/Core Image/Metal；`BlinkRedaction` 与 `BlinkCapture` 不依赖任何 UI 框架（`BlinkCapture` 的权限引导 UI 位于 `BlinkUI`）。
+- `BlinkRedactionMLX` 只被 App 组合根引用并注册到引擎注册表，其余模块对其无感知。
 
 ### 3.2 模块依赖拓扑
 
 ```mermaid
 flowchart TD
-    App["Mosa (.app)"] --> UI["MosaUI"]
-    App --> MLX["MosaRedactionMLX（Phase 4）"]
-    UI --> Canvas["MosaCanvas"]
-    UI --> Capture["MosaCapture"]
-    UI --> Redaction["MosaRedaction"]
+    App["Blink (.app)"] --> UI["BlinkUI"]
+    App --> MLX["BlinkRedactionMLX（Phase 4）"]
+    UI --> Canvas["BlinkCanvas"]
+    UI --> Capture["BlinkCapture"]
+    UI --> Redaction["BlinkRedaction"]
     MLX --> Redaction
     MLX --> MLXPkg["MLX Swift（SPM）"]
-    Canvas --> Core["MosaCore"]
+    Canvas --> Core["BlinkCore"]
     Capture --> Core
     Redaction --> Core
     UI --> Core
@@ -112,7 +112,7 @@ flowchart TD
 ### 3.3 目录结构
 
 ```
-Mosa/
+Blink/
 ├── Tuist.swift                      # Tuist 全局配置
 ├── Project.swift                    # 全部目标定义
 ├── Tuist/
@@ -121,20 +121,20 @@ Mosa/
 │       └── Module.swift             # 统一的框架/测试目标模板
 ├── App/
 │   ├── Sources/
-│   │   ├── MosaApp.swift            # @main，NSApplication 启动
+│   │   ├── BlinkApp.swift            # @main，NSApplication 启动
 │   │   ├── AppDelegate.swift
 │   │   ├── CompositionRoot.swift    # 依赖装配
 │   │   ├── StatusMenuController.swift
 │   │   └── CaptureSession.swift     # 单次截图会话状态机
 │   ├── Resources/                   # Assets、Localizable.xcstrings、内置 Prompt 预设
-│   └── Mosa.entitlements
+│   └── Blink.entitlements
 ├── Modules/
-│   ├── MosaCore/{Sources,Tests}
-│   ├── MosaCapture/Sources
-│   ├── MosaCanvas/{Sources,Tests}
-│   ├── MosaRedaction/{Sources,Tests,TestResources}
-│   ├── MosaRedactionMLX/Sources
-│   └── MosaUI/Sources
+│   ├── BlinkCore/{Sources,Tests}
+│   ├── BlinkCapture/Sources
+│   ├── BlinkCanvas/{Sources,Tests}
+│   ├── BlinkRedaction/{Sources,Tests,TestResources}
+│   ├── BlinkRedactionMLX/Sources
+│   └── BlinkUI/Sources
 └── docs/
 ```
 
@@ -146,18 +146,18 @@ Mosa/
 | `ARCHS` | `arm64` |
 | `SWIFT_VERSION` | `6.0` |
 | `SWIFT_STRICT_CONCURRENCY` | `complete` |
-| `SWIFT_DEFAULT_ACTOR_ISOLATION` | `MosaUI`、`MosaCanvas`、App 设为 `MainActor`；`MosaCore`、`MosaCapture`、`MosaRedaction` 保持 `nonisolated` |
+| `SWIFT_DEFAULT_ACTOR_ISOLATION` | `BlinkUI`、`BlinkCanvas`、App 设为 `MainActor`；`BlinkCore`、`BlinkCapture`、`BlinkRedaction` 保持 `nonisolated` |
 | `ENABLE_HARDENED_RUNTIME` | `YES` |
 | Info.plist | `LSUIElement = YES`，`LSMinimumSystemVersion = 26.0` |
 | Entitlements | 关闭 App Sandbox；无需额外 entitlement（屏幕录制与辅助功能走 TCC 用户授权） |
 
-外部依赖策略：Phase 0–3 零第三方依赖（快捷键用 Carbon `RegisterEventHotKey` 自行薄封装）；Phase 4 仅引入 MLX Swift 系列包，且限定在 `MosaRedactionMLX`。
+外部依赖策略：Phase 0–3 零第三方依赖（快捷键用 Carbon `RegisterEventHotKey` 自行薄封装）；Phase 4 仅引入 MLX Swift 系列包，且限定在 `BlinkRedactionMLX`。
 
 ## 4. 核心类型与协议边界
 
-### 4.1 坐标空间（MosaCore）
+### 4.1 坐标空间（BlinkCore）
 
-截图涉及四套坐标系，统一在 `MosaCore/Geometry` 中以强类型区分，禁止裸 `CGRect` 跨模块传递：
+截图涉及四套坐标系，统一在 `BlinkCore/Geometry` 中以强类型区分，禁止裸 `CGRect` 跨模块传递：
 
 | 类型 | 原点与单位 | 来源 |
 |------|-----------|------|
@@ -171,7 +171,7 @@ Mosa/
 ### 4.2 关键类型
 
 ```swift
-// MosaCore
+// BlinkCore
 public struct CapturedFrame: Sendable {            // 单屏定格结果，不可变
     public let displayID: CGDirectDisplayID
     public let image: CGImage                       // 原生像素分辨率
@@ -195,7 +195,7 @@ public struct RedactionSuggestion: Sendable, Identifiable, Hashable {
     public var isEnabled: Bool
 }
 
-// MosaCanvas
+// BlinkCanvas
 @MainActor @Observable
 public final class CaptureDocument {
     public let frame: CapturedFrame
@@ -211,15 +211,15 @@ public final class CaptureDocument {
 
 | 模块 | 协议 / 门面 | 说明 |
 |------|------------|------|
-| MosaCapture | `ScreenCapturing` | `func captureAllDisplays() async throws -> [CapturedFrame]` |
-| MosaCapture | `ElementHitTesting` | `func element(at: GlobalScreenRect.Point, in: WindowSnapshot) async -> GlobalScreenRect?`，带超时 |
-| MosaCapture | `PermissionChecking` | 屏幕录制 / 辅助功能授权状态查询与请求 |
-| MosaCapture | `HotKeyRegistering` | 注册、注销、冲突回报 |
-| MosaCanvas | `CanvasView` / `DocumentRenderer` | 宿主视图与渲染器，`render(document:scale:) -> CGImage` |
-| MosaCanvas | `DocumentExporter` | 剪贴板、文件（PNG/JPEG/HEIC）、贴图用扁平图 |
-| MosaRedaction | `RedactionPipeline` | `func run(_ request: RedactionRequest) -> AsyncThrowingStream<RedactionEvent, Error>` |
-| MosaRedaction | `SensitiveContentDetector` / `SemanticRedactionEngine` | 可插拔检测器与语义引擎，详见 [redaction-pipeline.md](redaction-pipeline.md) |
-| MosaCore | `SettingsStore` | 设置读取/写入与变更流 |
+| BlinkCapture | `ScreenCapturing` | `func captureAllDisplays() async throws -> [CapturedFrame]` |
+| BlinkCapture | `ElementHitTesting` | `func element(at: GlobalScreenRect.Point, in: WindowSnapshot) async -> GlobalScreenRect?`，带超时 |
+| BlinkCapture | `PermissionChecking` | 屏幕录制 / 辅助功能授权状态查询与请求 |
+| BlinkCapture | `HotKeyRegistering` | 注册、注销、冲突回报 |
+| BlinkCanvas | `CanvasView` / `DocumentRenderer` | 宿主视图与渲染器，`render(document:scale:) -> CGImage` |
+| BlinkCanvas | `DocumentExporter` | 剪贴板、文件（PNG/JPEG/HEIC）、贴图用扁平图 |
+| BlinkRedaction | `RedactionPipeline` | `func run(_ request: RedactionRequest) -> AsyncThrowingStream<RedactionEvent, Error>` |
+| BlinkRedaction | `SensitiveContentDetector` / `SemanticRedactionEngine` | 可插拔检测器与语义引擎，详见 [redaction-pipeline.md](redaction-pipeline.md) |
+| BlinkCore | `SettingsStore` | 设置读取/写入与变更流 |
 
 ### 4.4 并发模型
 
@@ -284,7 +284,7 @@ sequenceDiagram
         S->>O: 显示权限引导（SwiftUI）
     else 已授权
         par 每块屏并行
-            S->>C: captureImage(display, excluding Mosa)
+            S->>C: captureImage(display, excluding Blink)
         and
             S->>C: CGWindowListCopyWindowInfo(onScreenOnly)
         end
@@ -296,7 +296,7 @@ sequenceDiagram
 
 截图实现要点：
 
-- 使用 `SCScreenshotManager.captureImage(contentFilter:configuration:)`，每块屏一个 `SCContentFilter(display:excludingApplications:exceptingWindows:)`，排除 Mosa 自身窗口（贴图窗口按设置可选择保留）；`SCStreamConfiguration` 宽高设为屏幕点尺寸 × `backingScaleFactor`，`showsCursor` 按设置。
+- 使用 `SCScreenshotManager.captureImage(contentFilter:configuration:)`，每块屏一个 `SCContentFilter(display:excludingApplications:exceptingWindows:)`，排除 Blink 自身窗口（贴图窗口按设置可选择保留）；`SCStreamConfiguration` 宽高设为屏幕点尺寸 × `backingScaleFactor`，`showsCursor` 按设置。
 - `SCShareableContent` 在 App 启动与屏幕配置变化（`NSApplication.didChangeScreenParametersNotification`）时预取并缓存显示器对象，避免每次触发付出枚举开销。
 - 窗口列表用 `CGWindowListCopyWindowInfo(.optionOnScreenOnly)`：天然前→后 Z 序，过滤 `kCGWindowLayer != 0`、透明度为 0 与尺寸过小的窗口。
 - 选区限定在单块屏内；跨屏拼接不在当前范围。
@@ -324,7 +324,7 @@ sequenceDiagram
                             └─ 超时 / 未授权辅助功能：保持窗口级吸附
 ```
 
-- AX 查询对窗口所属进程的 `AXUIElementCreateApplication(pid)` 执行 `AXUIElementCopyElementAtPosition`，避免命中 Mosa 自身遮罩。
+- AX 查询对窗口所属进程的 `AXUIElementCreateApplication(pid)` 执行 `AXUIElementCopyElementAtPosition`，避免命中 Blink 自身遮罩。
 - 辅助功能权限是可选增强：未授权时仅提供窗口级吸附，设置页提示可开启。
 
 ### 6.4 像素放大镜
@@ -339,7 +339,7 @@ sequenceDiagram
 - 工具：矩形、椭圆、箭头、画笔、马赛克/模糊刷、文字、序号；撤销/重做；OCR 复制；一键打码（右键/长按弹出 Prompt 预设菜单）；贴图；保存；复制；转入辅助窗口。
 - 二级属性条（颜色、粗细、字号）在选中工具时展开。
 
-### 6.6 画布与渲染（MosaCanvas）
+### 6.6 画布与渲染（BlinkCanvas）
 
 - `Annotation` 为值类型枚举：`rect`、`ellipse`、`arrow`、`pen(path)`、`text`、`counter`，含样式与 `PixelRect` 几何。
 - `RedactionItem`：区域列表 + 样式（像素化 / 高斯模糊 / 纯色块）+ 来源（手动或 `SuggestionID`）+ 启用状态。
@@ -383,8 +383,8 @@ sequenceDiagram
 | 数据 | 存储 |
 |------|------|
 | 简单偏好（快捷键、开关、路径） | `UserDefaults` |
-| Prompt 预设、自定义规则 | `~/Library/Application Support/Mosa/*.json`（`Codable`，带 `schemaVersion`） |
-| MLX 模型 | `~/Library/Application Support/Mosa/Models/` |
+| Prompt 预设、自定义规则 | `~/Library/Application Support/Blink/*.json`（`Codable`，带 `schemaVersion`） |
+| MLX 模型 | `~/Library/Application Support/Blink/Models/` |
 | 截图历史 | 不持久化；仅内存保留最近一次文档供"贴图上次截图" |
 
 ## 8. 异常与降级总表
@@ -404,7 +404,7 @@ sequenceDiagram
 ## 9. 测试策略
 
 - **纯逻辑单测**：坐标换算、规则校验器（Luhn、身份证校验位、IP 解析）、定位反查与归一化映射、建议合并去重、编辑命令与撤销。
-- **端到端用例**：`MosaRedactionTests/TestResources` 放置真实截图夹具（聊天、终端、表单、网页），用真实 Vision 跑 OCR → 快速通道 → 定位，断言打码区域覆盖期望文本；语义通道用例在 `SystemLanguageModel.default.availability != .available` 时跳过。
+- **端到端用例**：`BlinkRedactionTests/TestResources` 放置真实截图夹具（聊天、终端、表单、网页），用真实 Vision 跑 OCR → 快速通道 → 定位，断言打码区域覆盖期望文本；语义通道用例在 `SystemLanguageModel.default.availability != .available` 时跳过。
 - **不做 UI 自动化**：遮罩、工具栏、辅助窗口通过手动运行验证。
 
 ## 10. 分阶段实施路线
@@ -420,4 +420,4 @@ flowchart LR
 | **Phase 1 极速截屏与标注** | 多屏并行定格、遮罩、选区调整、窗口吸附 + AX 元素吸附、放大镜取色、悬浮工具栏、`CaptureDocument` 与撤销、全部标注工具、手动马赛克/模糊、复制/保存/贴图窗口 | 满足第 1 节性能预算；导出图像与屏幕所见一致；混合 DPI 多屏选区坐标准确 |
 | **Phase 2 OCR 与一键打码** | Vision OCR 与 OCR 复制、人脸/二维码检测、结构化规则与自定义关键词/正则、Foundation Models 语义引擎（默认预设）、定位反查、合并、可用性与护栏降级、渐进式结果上屏 | 夹具端到端用例通过；AI 不可用设备上一键打码仍输出快速通道结果；语义结果无坐标漂移 |
 | **Phase 3 辅助窗口与自定义 Prompt** | 辅助窗口壳、同文档移交、建议清单勾选、Prompt 预设管理与临时指令重跑（复用 OCR 缓存、保留手动勾选）、OCR 文本校对复制、设置页完善 | 快捷流 → 辅助窗口无状态丢失且撤销连续；重跑只触发语义通道 |
-| **Phase 4 MLX 扩展** | `MosaRedactionMLX`：模型下载与校验、MLX 文本语义引擎、引擎选择与自动回退；预留 VLM 视觉打码接口 | 未开启 Apple Intelligence 的设备可通过 MLX 获得语义打码；引擎切换无需改动其他模块 |
+| **Phase 4 MLX 扩展** | `BlinkRedactionMLX`：模型下载与校验、MLX 文本语义引擎、引擎选择与自动回退；预留 VLM 视觉打码接口 | 未开启 Apple Intelligence 的设备可通过 MLX 获得语义打码；引擎切换无需改动其他模块 |
