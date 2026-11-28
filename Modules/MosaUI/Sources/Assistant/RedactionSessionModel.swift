@@ -34,8 +34,20 @@ public final class RedactionSessionModel {
 
     /// 当前生效语义引擎展示名称（由 `SemanticEngineRouter` 动态解析）。
     public private(set) var activeEngineDisplayName: String = "快速通道"
+    /// 当前生效语义引擎标识。
+    public private(set) var activeEngineID: EngineID?
     /// 当前活动引擎是否已就绪执行 AI 语义审查。
     public private(set) var isSemanticEngineReady: Bool = false
+
+    /// 当前生效引擎是否会向外部/配置 API 发送内容（OpenAI 兼容或云端决策 API）。
+    public var usesConfiguredAPIBackend: Bool {
+        switch activeEngineID {
+        case .openAICompatible, .openAIDecisions, .geminiDecisions:
+            true
+        default:
+            false
+        }
+    }
 
     /// 状态反馈字段。
     public private(set) var isRunningRedaction: Bool = false
@@ -106,12 +118,14 @@ public final class RedactionSessionModel {
         engineProbeTask?.cancel()
         let settings = settingsStore.settings
         guard settings.aiRedactionEnabled else {
+            activeEngineID = nil
             activeEngineDisplayName = "仅快速通道"
             isSemanticEngineReady = false
             return
         }
 
         guard let router = semanticRouter else {
+            activeEngineID = nil
             activeEngineDisplayName = settings.aiEnginePreference.displayName
             isSemanticEngineReady = true
             return
@@ -124,6 +138,7 @@ public final class RedactionSessionModel {
 
             switch decisionResolution {
             case let .resolved(engine):
+                self.activeEngineID = engine.id
                 self.activeEngineDisplayName = engine.id.localizedDisplayName
                 self.isSemanticEngineReady = true
             case let .unavailable(reason):
@@ -131,11 +146,13 @@ public final class RedactionSessionModel {
                    case let .resolved(legacyEngine) = await router.resolveEngine(for: nil)
                 {
                     guard !Task.isCancelled else { return }
+                    self.activeEngineID = legacyEngine.id
                     self.activeEngineDisplayName = legacyEngine.id.localizedDisplayName
                     self.isSemanticEngineReady = true
                     return
                 }
                 guard !Task.isCancelled else { return }
+                self.activeEngineID = nil
                 if case .deviceNotEligible = reason {
                     self.activeEngineDisplayName = "快速通道守护中"
                 } else {

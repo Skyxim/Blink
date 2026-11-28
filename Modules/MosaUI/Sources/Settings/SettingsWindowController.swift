@@ -1640,11 +1640,11 @@ private struct AIPresetsSettingsPage: View {
         case .mlxText:
             "已启用离线 4-bit 量化模型（\(settingsStore.settings.embeddedModel.selectedModelID)），完全离线运行，空闲自动释放内存。"
         case .openAICompatible:
-            "通过已配置的 OpenAI 兼容端点（\(settingsStore.settings.openAICompatible.modelName)）执行语义隐私审查。"
+            "将内容发送至已配置的 OpenAI 兼容 API（\(settingsStore.settings.openAICompatible.modelName)），请自行甄别目标服务安全性。"
         case .openAIDecisions:
-            "高敏像素先在本机纯黑预涂黑，再通过 OpenAI Decisions（\(settingsStore.settings.decisionsAPI.modelName)）零输出 Token 并行决策。"
+            "将内容发送至已配置的 OpenAI 决策 API（\(settingsStore.settings.decisionsAPI.modelName)），请自行甄别目标服务安全性。"
         case .geminiDecisions:
-            "高敏像素先在本机纯黑预涂黑，再通过 Gemini Decisions（\(settingsStore.settings.decisionsAPI.modelName)）零输出 Token 并行决策。"
+            "将内容发送至已配置的 Gemini 决策 API（\(settingsStore.settings.decisionsAPI.modelName)），请自行甄别目标服务安全性。"
         default:
             "按优先级自动调度可用语义引擎。"
         }
@@ -1944,10 +1944,50 @@ private struct AIPresetsSettingsPage: View {
         )
     }
 
+    private func apiPrivacyNoticeBanner(text: String, isWarning: Bool) -> some View {
+        let iconName = isWarning ? "exclamationmark.shield.fill" : "lock.shield.fill"
+        let tintColor = Color(nsColor: isWarning ? MosaColor.warnAmber : MosaColor.infoCalm)
+        let bgColor = Color(nsColor: isWarning ? MosaColor.warnAmberBackground : MosaColor.infoCalmBackground)
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 13))
+                .foregroundStyle(tintColor)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: MosaRadius.control, style: .continuous)
+                .fill(bgColor)
+        )
+    }
+
+    private static func isLoopbackEndpoint(_ rawURL: String) -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let host = URL(string: trimmed)?.host?.lowercased() else {
+            return false
+        }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    }
+
     // MARK: OpenAI 兼容端点配置区（Keychain 独立存密钥）
 
     private var openAICompatibleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isLocalEndpoint = Self.isLoopbackEndpoint(settingsStore.settings.openAICompatible.baseURL)
+        return VStack(alignment: .leading, spacing: 10) {
+            apiPrivacyNoticeBanner(
+                text: isLocalEndpoint
+                    ? "使用该后端会将截图内容发送至所配置的 API（当前为本机地址）；如改为外部接口，请自行甄别目标服务的安全性。"
+                    : "使用该后端会将截图内容发送至所配置的 API，请自行甄别目标服务的安全性；切换为本地后端可恢复完全离线。",
+                isWarning: !isLocalEndpoint
+            )
+
             Text("支持 Ollama、LM Studio 及任意 OpenAI 兼容 /v1 接口")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
@@ -2066,22 +2106,9 @@ private struct AIPresetsSettingsPage: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             // 隐私边界提示横幅
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color(nsColor: MosaColor.infoCalm))
-                    .padding(.top, 1)
-                Text("选择云端决策 API 时，高敏凭证会先在本机涂黑再将脱敏缩略图与结构节点发送至云端判别；切换为本地后端即可恢复 100% 离线。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.primary.opacity(0.86))
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: MosaRadius.control, style: .continuous)
-                    .fill(Color(nsColor: MosaColor.infoCalmBackground))
+            apiPrivacyNoticeBanner(
+                text: "使用云端决策 API 会将截图内容发送至所配置的外部 API，请自行甄别目标服务的安全性；切换为本地后端可恢复完全离线。",
+                isWarning: true
             )
 
             // 决策接口服务商选择

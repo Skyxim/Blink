@@ -135,6 +135,26 @@ struct AssistantSidebarView: View {
                 }
             }
 
+            if session.usesConfiguredAPIBackend {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(nsColor: MosaColor.warnAmber))
+                        .padding(.top, 1)
+                    Text("当前后端会将内容发送至所配置的 API，请自行甄别安全性")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: MosaRadius.control, style: .continuous)
+                        .fill(Color(nsColor: MosaColor.warnAmberBackground))
+                )
+            }
+
             LabeledContent("预设") {
                 Picker("预设", selection: $session.selectedPresetID) {
                     ForEach(session.presetStore.presets) { preset in
