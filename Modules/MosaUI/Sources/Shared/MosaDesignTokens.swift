@@ -129,25 +129,27 @@ public enum MosaColor {
     /// 主强调色：工具栏「完成」主按钮、激活态文字与描边、表单主操作。
     public static var accent: NSColor { .controlAccentColor }
 
-    /// 选区与窗口/AX 吸附炭灰黑主描边（Light `#1C1D20` `0.88` / Dark `#2C2E33` `0.94`）。
-    public static let snapStroke = dynamic(
-        name: "Mosa.snapStroke",
-        light: srgb(0x1C, 0x1D, 0x20, alpha: 0.88),
-        dark: srgb(0x2C, 0x2E, 0x33, alpha: 0.94)
+    /// Snipaste 风格截屏主题青蓝（Light `#1296F5` / Dark `#29B6F6`，用于识别框、选区边框、精密锚点与十字参考线）。
+    public static let captureAccent = dynamic(
+        name: "Mosa.captureAccent",
+        light: srgb(0x12, 0x96, 0xF5),
+        dark: srgb(0x29, 0xB6, 0xF6)
     )
 
-    /// 吸附框极细银灰对比内衬，确保纯黑窗口边缘依然清晰锐利。
-    public static let snapInnerStroke = dynamic(
-        name: "Mosa.snapInnerStroke",
-        light: NSColor.white.withAlphaComponent(0.55),
-        dark: NSColor.white.withAlphaComponent(0.48)
-    )
+    /// 窗口/AX 识别框主描边（Snipaste 经典清透青蓝）。
+    public static let snapStroke = captureAccent
 
-    /// 吸附框极克制中性灰黑微雾填充。
-    public static let snapFill = dynamic(
-        name: "Mosa.snapFill",
-        light: NSColor.black.withAlphaComponent(0.04),
-        dark: NSColor.black.withAlphaComponent(0.06)
+    /// 识别框与选区外缘极细暗衬，确保浅蓝或纯白背景下边界依然锐利可辨。
+    public static let snapOuterContrast = NSColor.black.withAlphaComponent(0.32)
+
+    /// 识别框内部零蒙层填充，完整保留原图通透像素。
+    public static let snapFill = NSColor.clear
+
+    /// 全屏精密十字定位参考线颜色（半透明主题青蓝，辅助对齐窗口与文字边缘）。
+    public static let crosshairGuide = dynamic(
+        name: "Mosa.crosshairGuide",
+        light: srgb(0x12, 0x96, 0xF5, alpha: 0.45),
+        dark: srgb(0x29, 0xB6, 0xF6, alpha: 0.48)
     )
 
     /// AI 语义靛紫（Light `#5E5CE6` / Dark `#7D7AFF`，仅克制点缀使用）。
@@ -225,8 +227,12 @@ public enum MosaColor {
         NSColor.separatorColor.withAlphaComponent(0.45)
     }
 
-    /// 全屏定格遮罩暗化层底色（通透度 `0.35`）。
-    public static let dimMask = NSColor.black.withAlphaComponent(0.35)
+    /// 全屏定格遮罩暗化层底色（参考 Snipaste 聚光对比度 `0.42`）。
+    public static let dimMask = NSColor.black.withAlphaComponent(0.42)
+
+    /// 截屏尺寸读数紧凑深色标签底色与描边。
+    public static let dimensionBadgeBg = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 0.88)
+    public static let dimensionBadgeBorder = NSColor.white.withAlphaComponent(0.16)
 
     /// 像素放大镜底部高对比信息底座底色。
     public static let loupeInfoBackground = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 0.92)

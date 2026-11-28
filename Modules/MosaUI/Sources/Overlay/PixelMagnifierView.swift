@@ -290,7 +290,7 @@ public final class PixelMagnifierView: NSView {
         }
         context.strokePath()
 
-        // 3. 绘制中性黑白双层十字准线（避开中心格，杜绝色相干扰）。
+        // 3. 绘制 Snipaste 风格主题青蓝精密十字准线（底层轻暗衬 + 1pt 清透青蓝，避开中心格）。
         let centerCellRect = CGRect(x: CGFloat(half) * cell, y: CGFloat(half) * cell, width: cell, height: cell)
         strokeCrosshair(
             in: context,
@@ -303,7 +303,7 @@ public final class PixelMagnifierView: NSView {
             in: context,
             centerCellRect: centerCellRect,
             gridHeight: gridHeight,
-            color: NSColor.white.withAlphaComponent(0.65),
+            color: MosaColor.captureAccent.withAlphaComponent(0.85),
             lineWidth: 1.0
         )
 

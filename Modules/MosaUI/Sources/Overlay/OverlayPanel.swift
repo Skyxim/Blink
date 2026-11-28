@@ -142,7 +142,7 @@ public final class OverlayPanel: NSPanel {
 
 // MARK: - CALayer 分层定格遮罩视图
 
-/// 使用 `CALayer` 分层渲染定格底图、镂空暗化层、炭灰黑双层吸附框、黑白双层锐利选区边线、9pt 纯白圆控点与原生玻璃尺寸胶囊。
+/// 使用 `CALayer` 分层渲染定格底图、聚光暗化层、全屏十字辅助线、Snipaste 风格青蓝识别/选区锐利边框、精密圆锚点与紧凑尺寸标签。
 @MainActor
 public final class OverlayView: NSView {
     public let frameData: CapturedFrame
@@ -152,11 +152,15 @@ public final class OverlayView: NSView {
     // 分层 CALayer
     private let backgroundLayer = CALayer()
     private let dimMaskLayer = CAShapeLayer()
+    /// 悬停瞄准与拖拽拉范围时的全屏精密十字对齐参考线。
+    private let crosshairGuideLayer = CAShapeLayer()
+    /// 窗口/AX 识别框底层暗衬（外贴边，无模糊投影）。
+    private let snapContrastLayer = CAShapeLayer()
+    /// 窗口/AX 识别框主描边（Snipaste 清透青蓝 2pt 锐线，内部零蒙层）。
     private let snapHighlightLayer = CAShapeLayer()
-    private let snapInnerHighlightLayer = CAShapeLayer()
-    /// 选区双层锐利对比边线底层（2.5pt 暗衬，无模糊投影）。
+    /// 选区边框底层暗衬（外贴边，避免浅蓝/纯白背景下边线发虚）。
     private let selectionOuterStrokeLayer = CAShapeLayer()
-    /// 选区双层锐利对比边线顶层（1.5pt 纯白锐线）。
+    /// 选区主边框（Snipaste 清透青蓝 1.5pt 锐线，严禁遮挡选区内像素）。
     private let selectionInnerStrokeLayer = CAShapeLayer()
     private var handleLayers: [OverlayResizeHandle: CALayer] = [:]
     private let dimensionPill = OverlayDimensionPill()
@@ -218,8 +222,9 @@ public final class OverlayView: NSView {
         CATransaction.setDisableActions(true)
         backgroundLayer.frame = bounds
         dimMaskLayer.frame = bounds
+        crosshairGuideLayer.frame = bounds
+        snapContrastLayer.frame = bounds
         snapHighlightLayer.frame = bounds
-        snapInnerHighlightLayer.frame = bounds
         selectionOuterStrokeLayer.frame = bounds
         selectionInnerStrokeLayer.frame = bounds
         CATransaction.commit()
@@ -318,6 +323,7 @@ public final class OverlayView: NSView {
         CATransaction.setDisableActions(true)
 
         updateDimMask(cutout: snapViewRect)
+        updateCrosshairGuide(at: cursorViewPoint)
         selectionOuterStrokeLayer.path = nil
         selectionInnerStrokeLayer.path = nil
         for handleLayer in handleLayers.values {
@@ -325,17 +331,13 @@ public final class OverlayView: NSView {
         }
 
         if let snapViewRect, snapViewRect.width >= 2, snapViewRect.height >= 2 {
-            let outerPath = CGPath(rect: snapViewRect.insetBy(dx: 0.5, dy: 0.5), transform: nil)
-            snapHighlightLayer.path = outerPath
+            // 外贴边绘制，确保识别框线条紧贴目标外缘，绝不遮挡内容像素。
+            let strokeRect = snapViewRect.insetBy(dx: -1.0, dy: -1.0).intersection(bounds)
+            let snapPath = CGPath(rect: strokeRect, transform: nil)
+            snapContrastLayer.path = snapPath
+            snapContrastLayer.isHidden = false
+            snapHighlightLayer.path = snapPath
             snapHighlightLayer.isHidden = false
-
-            if snapViewRect.width >= 6, snapViewRect.height >= 6 {
-                snapInnerHighlightLayer.path = CGPath(rect: snapViewRect.insetBy(dx: 1.5, dy: 1.5), transform: nil)
-                snapInnerHighlightLayer.isHidden = false
-            } else {
-                snapInnerHighlightLayer.path = nil
-                snapInnerHighlightLayer.isHidden = true
-            }
 
             let pxRect = pixelRect(from: snapViewRect)
             updateDimensionPill(
@@ -345,10 +347,10 @@ public final class OverlayView: NSView {
                 extra: axDepthHint
             )
         } else {
+            snapContrastLayer.path = nil
+            snapContrastLayer.isHidden = true
             snapHighlightLayer.path = nil
             snapHighlightLayer.isHidden = true
-            snapInnerHighlightLayer.path = nil
-            snapInnerHighlightLayer.isHidden = true
             dimensionPill.isHidden = true
         }
 
@@ -388,17 +390,20 @@ public final class OverlayView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
+        snapContrastLayer.path = nil
+        snapContrastLayer.isHidden = true
         snapHighlightLayer.path = nil
         snapHighlightLayer.isHidden = true
-        snapInnerHighlightLayer.path = nil
-        snapInnerHighlightLayer.isHidden = true
         updateDimMask(cutout: selectionViewRect)
+        updateCrosshairGuide(at: magnifierCursorPoint)
 
-        let borderPath = CGPath(rect: selectionViewRect, transform: nil)
+        // 外贴边 1.5pt 锐利选区边框，完整保留选区内每一像素。
+        let strokeRect = selectionViewRect.insetBy(dx: -0.75, dy: -0.75).intersection(bounds)
+        let borderPath = CGPath(rect: strokeRect, transform: nil)
         selectionOuterStrokeLayer.path = borderPath
         selectionInnerStrokeLayer.path = borderPath
 
-        let handleSize: CGFloat = 9
+        let handleSize: CGFloat = 7
         for (handle, handleLayer) in handleLayers {
             handleLayer.isHidden = !showsHandles
             if showsHandles {
@@ -446,10 +451,11 @@ public final class OverlayView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         updateDimMask(cutout: nil)
+        updateCrosshairGuide(at: nil)
+        snapContrastLayer.path = nil
+        snapContrastLayer.isHidden = true
         snapHighlightLayer.path = nil
         snapHighlightLayer.isHidden = true
-        snapInnerHighlightLayer.path = nil
-        snapInnerHighlightLayer.isHidden = true
         selectionOuterStrokeLayer.path = nil
         selectionInnerStrokeLayer.path = nil
         for handleLayer in handleLayers.values {
@@ -572,29 +578,37 @@ public final class OverlayView: NSView {
         dimMaskLayer.zPosition = 10
         rootLayer.addSublayer(dimMaskLayer)
 
+        // 全屏精密十字定位参考线（Snipaste 风格 1pt 细虚线，悬停与拉框/微调边缘时显示）
+        crosshairGuideLayer.actions = disabledActions
+        crosshairGuideLayer.frame = bounds
+        crosshairGuideLayer.fillColor = nil
+        crosshairGuideLayer.lineWidth = 1.0
+        crosshairGuideLayer.lineDashPattern = [4, 3]
+        crosshairGuideLayer.isHidden = true
+        crosshairGuideLayer.zPosition = 15
+        rootLayer.addSublayer(crosshairGuideLayer)
+
+        // 窗口/AX 识别框（外贴边 2pt 清透青蓝 + 极细暗衬，零模糊阴影与内部填色）
+        snapContrastLayer.actions = disabledActions
+        snapContrastLayer.frame = bounds
+        snapContrastLayer.fillColor = nil
+        snapContrastLayer.lineWidth = 3.0
+        snapContrastLayer.isHidden = true
+        snapContrastLayer.zPosition = 20
+        rootLayer.addSublayer(snapContrastLayer)
+
         snapHighlightLayer.actions = disabledActions
         snapHighlightLayer.frame = bounds
+        snapHighlightLayer.fillColor = nil
         snapHighlightLayer.lineWidth = 2.0
-        snapHighlightLayer.shadowOpacity = 0.28
-        snapHighlightLayer.shadowRadius = 5.0
-        snapHighlightLayer.shadowOffset = .zero
         snapHighlightLayer.isHidden = true
-        snapHighlightLayer.zPosition = 20
+        snapHighlightLayer.zPosition = 21
         rootLayer.addSublayer(snapHighlightLayer)
 
-        snapInnerHighlightLayer.actions = disabledActions
-        snapInnerHighlightLayer.frame = bounds
-        snapInnerHighlightLayer.fillColor = nil
-        snapInnerHighlightLayer.lineWidth = 1.0
-        snapInnerHighlightLayer.isHidden = true
-        snapInnerHighlightLayer.zPosition = 21
-        rootLayer.addSublayer(snapInnerHighlightLayer)
-
-        // 选区双层锐利对比边线（底层 2.5pt 暗衬 + 顶层 1.5pt 纯白，无模糊阴影）
+        // 选区外贴边双层锐利边线（底层 2.5pt 极轻暗衬 + 顶层 1.5pt Snipaste 清透青蓝锐线）
         selectionOuterStrokeLayer.actions = disabledActions
         selectionOuterStrokeLayer.frame = bounds
         selectionOuterStrokeLayer.fillColor = nil
-        selectionOuterStrokeLayer.strokeColor = NSColor.black.withAlphaComponent(0.48).cgColor
         selectionOuterStrokeLayer.lineWidth = 2.5
         selectionOuterStrokeLayer.zPosition = 29
         rootLayer.addSublayer(selectionOuterStrokeLayer)
@@ -602,23 +616,21 @@ public final class OverlayView: NSView {
         selectionInnerStrokeLayer.actions = disabledActions
         selectionInnerStrokeLayer.frame = bounds
         selectionInnerStrokeLayer.fillColor = nil
-        selectionInnerStrokeLayer.strokeColor = NSColor.white.withAlphaComponent(0.96).cgColor
         selectionInnerStrokeLayer.lineWidth = 1.5
         selectionInnerStrokeLayer.zPosition = 30
         rootLayer.addSublayer(selectionInnerStrokeLayer)
 
-        // 8 个 9×9pt 纯白圆控点（细暗描边 + 轻柔和向下投影）
+        // 8 个 7×7pt 精密锚点（主题青蓝实心 + 1.5pt 纯白锐利外环）
         for handle in OverlayResizeHandle.allCases {
             let handleLayer = CALayer()
             handleLayer.actions = disabledActions
-            handleLayer.backgroundColor = NSColor.white.cgColor
-            handleLayer.borderColor = NSColor.black.withAlphaComponent(0.26).cgColor
-            handleLayer.borderWidth = 1.0
-            handleLayer.cornerRadius = 4.5
+            handleLayer.borderColor = NSColor.white.cgColor
+            handleLayer.borderWidth = 1.5
+            handleLayer.cornerRadius = 3.5
             handleLayer.shadowColor = NSColor.black.cgColor
             handleLayer.shadowOpacity = 0.28
-            handleLayer.shadowRadius = 2.5
-            handleLayer.shadowOffset = CGSize(width: 0, height: 1)
+            handleLayer.shadowRadius = 1.5
+            handleLayer.shadowOffset = CGSize(width: 0, height: 0.5)
             handleLayer.isHidden = true
             handleLayer.zPosition = 40
             rootLayer.addSublayer(handleLayer)
@@ -632,10 +644,17 @@ public final class OverlayView: NSView {
 
     private func applyDynamicLayerColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            snapHighlightLayer.strokeColor = MosaColor.snapStroke.cgColor
-            snapHighlightLayer.fillColor = MosaColor.snapFill.cgColor
-            snapHighlightLayer.shadowColor = NSColor.black.cgColor
-            snapInnerHighlightLayer.strokeColor = MosaColor.snapInnerStroke.cgColor
+            let accent = MosaColor.captureAccent.cgColor
+            let contrast = MosaColor.snapOuterContrast.cgColor
+            crosshairGuideLayer.strokeColor = MosaColor.crosshairGuide.cgColor
+            snapContrastLayer.strokeColor = contrast
+            snapHighlightLayer.strokeColor = accent
+            snapHighlightLayer.fillColor = nil
+            selectionOuterStrokeLayer.strokeColor = contrast
+            selectionInnerStrokeLayer.strokeColor = accent
+            for handleLayer in handleLayers.values {
+                handleLayer.backgroundColor = accent
+            }
         }
     }
 
@@ -652,8 +671,9 @@ public final class OverlayView: NSView {
     private func ensureOverlayLayersOnTop() {
         canvasHostView?.layer?.zPosition = 5
         dimMaskLayer.zPosition = 10
-        snapHighlightLayer.zPosition = 20
-        snapInnerHighlightLayer.zPosition = 21
+        crosshairGuideLayer.zPosition = 15
+        snapContrastLayer.zPosition = 20
+        snapHighlightLayer.zPosition = 21
         selectionOuterStrokeLayer.zPosition = 29
         selectionInnerStrokeLayer.zPosition = 30
         for handleLayer in handleLayers.values {
@@ -672,16 +692,34 @@ public final class OverlayView: NSView {
         dimMaskLayer.path = path
     }
 
+    /// 沿光标位置绘制贯穿全屏的 1pt 像素对齐十字参考线；传入 `nil` 时隐藏。
+    private func updateCrosshairGuide(at viewPoint: CGPoint?) {
+        guard let pt = viewPoint else {
+            crosshairGuideLayer.path = nil
+            crosshairGuideLayer.isHidden = true
+            return
+        }
+        let x = floor(pt.x) + 0.5
+        let y = floor(pt.y) + 0.5
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: bounds.minX, y: y))
+        path.addLine(to: CGPoint(x: bounds.maxX, y: y))
+        path.move(to: CGPoint(x: x, y: bounds.minY))
+        path.addLine(to: CGPoint(x: x, y: bounds.maxY))
+        crosshairGuideLayer.path = path
+        crosshairGuideLayer.isHidden = false
+    }
+
     private func updateDimensionPill(for rect: CGRect, pixelWidth: Int, pixelHeight: Int, extra: String?) {
         dimensionPill.update(pixelWidth: pixelWidth, pixelHeight: pixelHeight, axHint: extra)
         let pillSize = dimensionPill.fittingSize
         var x = rect.minX
-        var y = rect.minY - pillSize.height - 8
-        if y < bounds.minY + 8 {
-            y = rect.minY + 8
-            x = rect.minX + 8
+        var y = rect.minY - pillSize.height - 6
+        if y < bounds.minY + 6 {
+            y = rect.minY + 6
+            x = rect.minX + 6
         }
-        x = min(max(x, bounds.minX + 8), bounds.maxX - pillSize.width - 8)
+        x = min(max(x, bounds.minX + 6), bounds.maxX - pillSize.width - 6)
         dimensionPill.frame = CGRect(origin: CGPoint(x: floor(x), y: floor(y)), size: pillSize)
         dimensionPill.isHidden = false
     }
@@ -707,18 +745,13 @@ public final class OverlayView: NSView {
     }
 }
 
-// MARK: - 选区尺寸原生 Liquid Glass 胶囊（24pt, R12, 等宽数字）
+// MARK: - 选区尺寸紧凑高对比读数条（Snipaste 风格 22pt, R6, 等宽数字）
 
 @MainActor
 private final class OverlayDimensionPill: NSView {
-    private static let pillHeight: CGFloat = 24
+    private static let pillHeight: CGFloat = 22
+    private static let cornerRadius: CGFloat = MosaRadius.badge
 
-    private let pill = GlassPillContainer(
-        cornerRadius: MosaRadius.pill(forHeight: 24),
-        style: .regular,
-        interactive: false,
-        shadowLevel: .floatingPill
-    )
     private let label = NSTextField(labelWithString: "")
 
     private var lastPixelWidth: Int = 0
@@ -728,32 +761,26 @@ private final class OverlayDimensionPill: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.cornerRadius = Self.cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = MosaColor.dimensionBadgeBg.cgColor
+        layer?.borderColor = MosaColor.dimensionBadgeBorder.cgColor
+        layer?.borderWidth = 0.5
         layer?.masksToBounds = false
-
-        pill.allowsHitTesting = false
-        pill.translatesAutoresizingMaskIntoConstraints = false
-
-        let contentStack = NSStackView()
-        contentStack.orientation = .horizontal
-        contentStack.alignment = .centerY
-        contentStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
-        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.24
+        layer?.shadowRadius = 4
+        layer?.shadowOffset = CGSize(width: 0, height: 1)
 
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
-        contentStack.addArrangedSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
 
-        pill.contentView = contentStack
-        pill.onReducedTransparencyChanged = { [weak self] _ in
-            self?.refreshAttributedText()
-        }
-
-        addSubview(pill)
         NSLayoutConstraint.activate([
-            pill.leadingAnchor.constraint(equalTo: leadingAnchor),
-            pill.trailingAnchor.constraint(equalTo: trailingAnchor),
-            pill.topAnchor.constraint(equalTo: topAnchor),
-            pill.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
             heightAnchor.constraint(equalToConstant: Self.pillHeight),
         ])
     }
@@ -779,15 +806,12 @@ private final class OverlayDimensionPill: NSView {
 
     override var fittingSize: NSSize {
         let textSize = label.intrinsicContentSize
-        return NSSize(width: ceil(textSize.width) + 20, height: Self.pillHeight)
+        return NSSize(width: ceil(textSize.width) + 16, height: Self.pillHeight)
     }
 
     private func refreshAttributedText() {
-        let useLightText = pill.isUsingReducedTransparencyFallback
-        let primaryColor: NSColor = useLightText ? .white : .labelColor
-        let secondaryColor: NSColor = useLightText
-            ? NSColor.white.withAlphaComponent(0.72)
-            : .secondaryLabelColor
+        let primaryColor = NSColor.white.withAlphaComponent(0.96)
+        let secondaryColor = NSColor.white.withAlphaComponent(0.68)
 
         let attributed = NSMutableAttributedString(
             string: "\(lastPixelWidth) × \(lastPixelHeight)",
@@ -799,9 +823,9 @@ private final class OverlayDimensionPill: NSView {
 
         if let hint = lastAXHint, !hint.isEmpty {
             attributed.append(NSAttributedString(
-                string: "  ·  \(hint)",
+                string: " · \(hint)",
                 attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
                     .foregroundColor: secondaryColor,
                 ]
             ))
