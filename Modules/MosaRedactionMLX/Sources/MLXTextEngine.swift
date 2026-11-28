@@ -118,6 +118,16 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
         input: SemanticDecisionInput,
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
+        // 新架构优先路径：使用面向小模型的 `rich` 档关系还原投影 + 分组英文 JSON + 容错解析。
+        if let projection = input.richAIProjection ?? input.aiProjection, !projection.slotsByID.isEmpty {
+            await executeProjectionDecisions(
+                projection: projection,
+                input: input,
+                continuation: continuation
+            )
+            return
+        }
+
         guard !input.sceneGraph.candidatesByID.isEmpty else { return }
         if Task.isCancelled { return }
 
@@ -191,6 +201,81 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
 
         if failedChunkCount > 0, !Task.isCancelled {
             continuation.yield(.degraded(.semanticError(message: "内嵌模型有 \(failedChunkCount) 个场景片段未能完成节点决策，已保留其余识别结果")))
+        }
+    }
+
+    private func executeProjectionDecisions(
+        projection: AIProjection,
+        input: SemanticDecisionInput,
+        continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
+    ) async {
+        if Task.isCancelled { return }
+
+        let config: EmbeddedModelConfig
+        if let overrideConfig = input.embeddedModelConfig {
+            config = overrideConfig
+        } else {
+            config = await configProvider()
+        }
+        if case let .unavailable(reason) = await availability(for: config) {
+            continuation.yield(.degraded(reason))
+            return
+        }
+        if Task.isCancelled { return }
+
+        let container: ModelContainer
+        do {
+            container = try await modelManager.loadContainer(for: config.selectedModelID)
+        } catch is CancellationError {
+            return
+        } catch {
+            MosaLog.redaction.error("failed to load embedded mlx model: \(error.localizedDescription)")
+            continuation.yield(.degraded(.semanticError(message: "内嵌模型加载失败：\(error.localizedDescription)")))
+            return
+        }
+
+        defer {
+            Task {
+                await self.modelManager.scheduleIdleUnload()
+            }
+        }
+
+        let chunks = projection.makeChunks(maxTokensPerChunk: chunkTokenBudget)
+        guard !chunks.isEmpty else { return }
+
+        var failedChunkCount = 0
+        for chunk in chunks {
+            if Task.isCancelled { return }
+            guard !chunk.slotIDs.isEmpty else { continue }
+
+            let userPrompt = AIProjection.formatUserPrompt(
+                prompt: input.prompt,
+                chunkText: chunk.text,
+                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            )
+            let dynamicMaxTokens = min(512, max(decisionMaxOutputTokens, 96 + 8 * chunk.slotIDs.count))
+
+            do {
+                let rawOutput = try await generateText(
+                    container: container,
+                    systemInstructions: AIProjection.systemInstructions,
+                    userPrompt: userPrompt,
+                    maxTokens: dynamicMaxTokens
+                )
+                let envelope = DecisionEnvelopeParser.parse(rawOutput)
+                if !envelope.isEmpty {
+                    continuation.yield(.envelope(envelope))
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                failedChunkCount += 1
+                MosaLog.redaction.warning("embedded mlx projection chunk failed: \(error.localizedDescription)")
+            }
+        }
+
+        if failedChunkCount > 0, !Task.isCancelled {
+            continuation.yield(.degraded(.semanticError(message: "内嵌模型有 \(failedChunkCount) 个场景片段未能完成语义审查，已保留其余识别结果")))
         }
     }
 

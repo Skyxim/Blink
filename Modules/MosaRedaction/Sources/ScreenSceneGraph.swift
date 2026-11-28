@@ -336,6 +336,14 @@ public struct NodeDecision: Sendable, Hashable {
 /// 送入任意 `SemanticDecisionEngine` 的统一结构化输入包。
 public struct SemanticDecisionInput: Sendable {
     public let sceneGraph: ScreenSceneGraph
+    /// 纯文本空间关系图（新架构唯一底层事实源，零内容分析）。
+    public let textGraph: ScreenTextGraph?
+    /// 内容分析与规则投影结果（含受保护标签、Tier A/B 预判与跨行缝合链）。
+    public let ruleProjection: RuleProjectionResult?
+    /// 面向云端大模型的紧凑关系还原投影（`compact` 档）。
+    public let aiProjection: AIProjection?
+    /// 面向端侧小模型的富语境关系还原投影（`rich` 档）。
+    public let richAIProjection: AIProjection?
     public let prompt: ResolvedPrompt
     /// 是否在自定义指令中包含显式“保留/排除”语义（决定是否允许 `.keep` 动作生效）。
     public let allowsExplicitKeepOverride: Bool
@@ -349,6 +357,10 @@ public struct SemanticDecisionInput: Sendable {
 
     public init(
         sceneGraph: ScreenSceneGraph,
+        textGraph: ScreenTextGraph? = nil,
+        ruleProjection: RuleProjectionResult? = nil,
+        aiProjection: AIProjection? = nil,
+        richAIProjection: AIProjection? = nil,
         prompt: ResolvedPrompt,
         allowsExplicitKeepOverride: Bool = false,
         thresholdPolicy: DecisionThresholdPolicy = .default,
@@ -359,6 +371,10 @@ public struct SemanticDecisionInput: Sendable {
         decisionsAPIConfig: DecisionsAPIConfig? = nil
     ) {
         self.sceneGraph = sceneGraph
+        self.textGraph = textGraph
+        self.ruleProjection = ruleProjection
+        self.aiProjection = aiProjection
+        self.richAIProjection = richAIProjection
         self.prompt = prompt
         self.allowsExplicitKeepOverride = allowsExplicitKeepOverride
         self.thresholdPolicy = thresholdPolicy
@@ -403,6 +419,8 @@ public struct SemanticDecisionInput: Sendable {
 /// 统一语义决策引擎的流式事件。
 public enum SemanticDecisionEvent: Sendable, Equatable {
     case decisions([NodeDecision])
+    /// 新架构分组 JSON 决策信封（由主管线统一送入 `DecisionVerifier` 与同屏传播）。
+    case envelope(ParsedDecisionEnvelope)
     case skippedNodeIDs([CandidateNodeID], reason: String)
     case degraded(DegradeReason)
 }

@@ -31,10 +31,15 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
 
     private struct CachedDocumentState: Sendable {
         let ocrResult: OCRResult
+        let visualDetections: [VisualDetection]
+        /// 一次构建永久复用的纯文本空间关系图（零内容分析）。
+        let textGraph: ScreenTextGraph
         let highSensitivityMatches: [RuleMatch]
         let sceneGraph: ScreenSceneGraph
         let highSensitivityRects: [PixelRect]
         let sensitiveOriginals: [String]
+        /// 阶段一快速通道产出的建议映射（供 AI `keep` 纠偏 Tier B 误报时覆写关闭）。
+        let fastSuggestionsByID: [SuggestionID: RedactionSuggestion]
     }
 
     private let ocrService: any OCRService
@@ -76,6 +81,16 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         } else {
             await semanticEngine?.prewarm()
         }
+    }
+
+    /// 查询当前是否已为指定 `(documentID, cropRect, languages)` 缓存了 `ScreenTextGraph`。
+    public func cachedTextGraph(
+        documentID: UUID,
+        cropRect: PixelRect,
+        languages: [String]
+    ) -> ScreenTextGraph? {
+        let key = OCRCacheKey(documentID: documentID, cropRect: cropRect, languages: languages)
+        return cache[key]?.textGraph
     }
 
     /// 查询当前是否已为指定 `(documentID, cropRect, languages)` 缓存了 `ScreenSceneGraph`（便于诊断与单测验证）。
@@ -143,23 +158,37 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         )
 
         var ocrResult = OCRResult(imageSize: fullSize, lines: [])
+        var cachedVisualDetections: [VisualDetection] = []
+        var textGraph: ScreenTextGraph?
+        var ruleProjection: RuleProjectionResult?
         var ruleMatchesForPlaceholder: [RuleMatch] = []
         var sceneGraph: ScreenSceneGraph?
         var highSensitivityRects: [PixelRect] = []
         var sensitiveOriginals: [String] = []
+        var fastSuggestionsByID: [SuggestionID: RedactionSuggestion] = [:]
         var totalSuggestionIDs: Set<SuggestionID> = []
         var unlocatedFindings: [SemanticFinding] = []
         var skippedLineIndices: Set<Int> = []
 
-        // 阶段一：OCR、快速通道与屏幕场景图构建（当 skipFastChannel = true 且缓存命中时直接复用缓存图，零重新构图开销）。
+        // 阶段一：OCR、纯空间关系图构建与内容分析规则投影（`skipFastChannel = true` 且缓存命中时直接复用纯图与 OCR，零重新建图开销）。
         if request.skipFastChannel, let cached = readCache(for: cacheKey) {
             ocrResult = cached.ocrResult
+            cachedVisualDetections = cached.visualDetections
+            textGraph = cached.textGraph
             ruleMatchesForPlaceholder = cached.highSensitivityMatches
             sceneGraph = cached.sceneGraph
             highSensitivityRects = cached.highSensitivityRects
             sensitiveOriginals = cached.sensitiveOriginals
+            fastSuggestionsByID = cached.fastSuggestionsByID
+            // 在复用的纯图上仅按当前配置轻量重跑规则投影，无需重建图。
+            ruleProjection = RuleProjection.analyze(
+                graph: cached.textGraph,
+                ocrLines: cached.ocrResult.lines,
+                config: request.config,
+                ruleEngine: ruleEngine
+            )
             continuation.yield(.ocrCompleted(ocrResult))
-            MosaLog.redaction.debug("reused cached ocr and scene graph for document \(request.documentID.uuidString)")
+            MosaLog.redaction.debug("reused cached ocr and text graph for document \(request.documentID.uuidString)")
         } else {
             let ocrServiceRef = ocrService
             let visualDetectorRef = visualDetector
@@ -190,6 +219,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
 
             let visualDetections = await visualTask
             let ocrOutcome = await ocrTask
+            cachedVisualDetections = visualDetections
 
             if Task.isCancelled { return }
 
@@ -203,43 +233,41 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                 continuation.yield(.degraded(.ocrFailed(message: error.localizedDescription)))
             }
 
-            let ruleOutcome = ruleEngine.detect(in: ocrResult.lines, config: request.config)
-            for invalidRegex in ruleOutcome.invalidCustomRegexes {
+            // 1. 构建底层纯文本空间关系图（零内容分析，一次构建永久缓存）。
+            let builtTextGraph = ScreenTextGraphBuilder.build(
+                ocrLines: ocrResult.lines,
+                visualDetections: visualDetections,
+                image: request.image,
+                imageSize: fullSize,
+                cropRect: effectiveCropRect
+            )
+            textGraph = builtTextGraph
+
+            // 2. 上层 A：在纯图之上执行内容分析与三档规则投影（含锚定词表、地理三级、公共/开发实体过滤与 LabelGuard）。
+            let builtRuleProjection = RuleProjection.analyze(
+                graph: builtTextGraph,
+                ocrLines: ocrResult.lines,
+                config: request.config,
+                ruleEngine: ruleEngine
+            )
+            ruleProjection = builtRuleProjection
+            for invalidRegex in builtRuleProjection.invalidCustomRegexes {
                 continuation.yield(.degraded(.customRegexInvalid(pattern: invalidRegex.pattern)))
             }
 
-            let rawHighSensitivityMatches = ruleOutcome.matches.filter { $0.category.sensitivityLevel == .high }
+            ruleMatchesForPlaceholder = builtRuleProjection.tierAMatches
 
-            // 先构建屏幕场景图，再用场景图同时赋能快速通道（跨区防误拼、NER 标签防误报、KV/表格结构直驱）。
+            // 保留兼容 `ScreenSceneGraph` 供 SoM 门禁与遗留自定义引擎使用。
             let builtSceneGraph = ScreenLayoutAnalyzer.analyze(
                 ocrLines: ocrResult.lines,
                 visualDetections: visualDetections,
-                highSensitivityMatches: rawHighSensitivityMatches,
-                fastRuleMatches: ruleOutcome.matches,
+                highSensitivityMatches: builtRuleProjection.tierAMatches,
+                fastRuleMatches: builtRuleProjection.fastRuleMatches,
                 imageSize: fullSize,
                 cropRect: effectiveCropRect,
                 hasCustomDirective: request.customDirective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             )
             sceneGraph = builtSceneGraph
-
-            let regionSafeRuleMatches = StructuredFastMatcher.filterCrossRegionMatches(
-                ruleOutcome.matches,
-                in: builtSceneGraph,
-                ocrLines: ocrResult.lines
-            )
-            ruleMatchesForPlaceholder = regionSafeRuleMatches.filter { $0.category.sensitivityLevel == .high }
-
-            let nerMatches = nerDetector.detect(
-                in: ocrResult.lines,
-                config: request.config,
-                sceneGraph: builtSceneGraph
-            )
-            let structuredFastMatches = StructuredFastMatcher.match(
-                in: builtSceneGraph,
-                ocrLines: ocrResult.lines,
-                config: request.config
-            )
-            let combinedFastRuleMatches = regionSafeRuleMatches + nerMatches + structuredFastMatches
 
             let linesByIndex = Dictionary(uniqueKeysWithValues: ocrResult.lines.map { ($0.index, $0) })
             highSensitivityRects = ruleMatchesForPlaceholder.flatMap { match in
@@ -250,44 +278,76 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             }
             sensitiveOriginals = ruleMatchesForPlaceholder.map(\.matchedText)
 
-            writeCache(
-                CachedDocumentState(
-                    ocrResult: ocrResult,
-                    highSensitivityMatches: ruleMatchesForPlaceholder,
-                    sceneGraph: builtSceneGraph,
-                    highSensitivityRects: highSensitivityRects,
-                    sensitiveOriginals: sensitiveOriginals
-                ),
-                for: cacheKey
-            )
-
+            var emittedFastSuggestions: [RedactionSuggestion] = []
             if !request.skipFastChannel {
-                let fastSuggestions = RedactionMerger.mergeFastChannel(
+                var fastSuggestions = RedactionMerger.mergeFastChannel(
                     visualDetections: visualDetections,
-                    ruleMatches: combinedFastRuleMatches,
+                    ruleMatches: builtRuleProjection.fastRuleMatches,
                     ocrLines: ocrResult.lines,
                     clipRect: effectiveCropRect
                 )
+
+                // 对快速通道高置信确认的人名/机构执行同屏实体一致性传播（经 LabelGuard 保护）。
+                let fastSeeds: [EntityPropagationPass.ConfirmedEntity] = builtRuleProjection.fastRuleMatches.compactMap { match in
+                    guard match.isEnabled,
+                          match.category == .personName || match.category == .organization
+                    else {
+                        return nil
+                    }
+                    return EntityPropagationPass.ConfirmedEntity(text: match.matchedText, category: match.category)
+                }
+                let propagatedFast = EntityPropagationPass.propagate(
+                    seeds: fastSeeds,
+                    graph: builtTextGraph,
+                    ruleResult: builtRuleProjection,
+                    ocrLines: ocrResult.lines,
+                    existingSuggestionIDs: Set(fastSuggestions.map(\.id)),
+                    config: request.config,
+                    source: .rule(ruleID: "propagation.fast"),
+                    clipRect: effectiveCropRect
+                )
+                fastSuggestions.append(contentsOf: propagatedFast)
+                emittedFastSuggestions = fastSuggestions
+
                 for suggestion in fastSuggestions {
                     totalSuggestionIDs.insert(suggestion.id)
+                    fastSuggestionsByID[suggestion.id] = suggestion
                 }
                 if !fastSuggestions.isEmpty {
                     continuation.yield(.suggestions(fastSuggestions, stage: .fast))
                 }
             }
+
+            writeCache(
+                CachedDocumentState(
+                    ocrResult: ocrResult,
+                    visualDetections: visualDetections,
+                    textGraph: builtTextGraph,
+                    highSensitivityMatches: ruleMatchesForPlaceholder,
+                    sceneGraph: builtSceneGraph,
+                    highSensitivityRects: highSensitivityRects,
+                    sensitiveOriginals: sensitiveOriginals,
+                    fastSuggestionsByID: Dictionary(uniqueKeysWithValues: emittedFastSuggestions.map { ($0.id, $0) })
+                ),
+                for: cacheKey
+            )
         }
 
         if Task.isCancelled { return }
 
-        // 阶段二：语义决策通道（优先走统一的 SemanticDecisionEngine + NodeDecisionResolver，未实现新协议的旧引擎自动平滑回退）。
+        // 阶段二：语义决策通道（优先走新架构 `AIProjection` + 分组 JSON + `DecisionVerifier` + 同屏传播）。
         let hasSemanticTarget = directDecisionEngine != nil || semanticEngine != nil
         if request.config.enableSemanticAI,
            hasSemanticTarget,
            let activeSceneGraph = sceneGraph,
-           !ocrResult.lines.isEmpty || !activeSceneGraph.candidatesByID.isEmpty
+           !ocrResult.lines.isEmpty || !activeSceneGraph.candidatesByID.isEmpty || !(textGraph?.nodes.isEmpty ?? true)
         {
             await runSemanticStage(
                 sceneGraph: activeSceneGraph,
+                textGraph: textGraph,
+                ruleProjection: ruleProjection,
+                visualDetections: cachedVisualDetections,
+                fastSuggestionsByID: fastSuggestionsByID,
                 ocrLines: ocrResult.lines,
                 highSensitivityMatches: ruleMatchesForPlaceholder,
                 highSensitivityRects: highSensitivityRects,
@@ -335,6 +395,10 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
 
     private func runSemanticStage(
         sceneGraph: ScreenSceneGraph,
+        textGraph: ScreenTextGraph?,
+        ruleProjection: RuleProjectionResult?,
+        visualDetections: [VisualDetection],
+        fastSuggestionsByID: [SuggestionID: RedactionSuggestion],
         ocrLines: [OCRLine],
         highSensitivityMatches: [RuleMatch],
         highSensitivityRects: [PixelRect],
@@ -357,10 +421,33 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             candidateSuggestionThreshold: decisionsConfig?.candidateSuggestionThreshold ?? 0.35
         )
 
+        // 基于纯空间关系图构建双密度关系还原文本投影（云端 compact 档 + 端侧小模型 rich 档）。
+        let compactAIProjection: AIProjection?
+        let richAIProjection: AIProjection?
+        if let textGraph, let ruleProjection {
+            compactAIProjection = AIProjection.build(
+                graph: textGraph,
+                ruleResult: ruleProjection,
+                ocrLines: ocrLines,
+                visualDetections: visualDetections,
+                density: .compact
+            )
+            richAIProjection = AIProjection.build(
+                graph: textGraph,
+                ruleResult: ruleProjection,
+                ocrLines: ocrLines,
+                visualDetections: visualDetections,
+                density: .rich
+            )
+        } else {
+            compactAIProjection = nil
+            richAIProjection = nil
+        }
+
         // 懒加载本机预脱敏 SoM 标注图（仅当目标决策引擎需要图像时触发，且严格经过高敏纯黑强校验）。
         let gate = preRedactionGate
         let requestImage = request.image
-        let maskedSceneText = StructuredPromptSerializer.serialize(sceneGraph: sceneGraph)
+        let maskedSceneText = compactAIProjection?.renderedText ?? StructuredPromptSerializer.serialize(sceneGraph: sceneGraph)
         let somImageProvider: @Sendable () -> PreRedactedSoMImage? = {
             do {
                 return try gate.preparePreRedactedSoMImage(
@@ -379,6 +466,10 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
 
         let decisionInput = SemanticDecisionInput(
             sceneGraph: sceneGraph,
+            textGraph: textGraph,
+            ruleProjection: ruleProjection,
+            aiProjection: compactAIProjection,
+            richAIProjection: richAIProjection,
             prompt: resolvedPrompt,
             allowsExplicitKeepOverride: allowsKeepOverride,
             thresholdPolicy: thresholdPolicy,
@@ -399,6 +490,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             await executeDecisionEngine(
                 activeDecisionEngine: directDecisionEngine,
                 decisionInput: decisionInput,
+                fastSuggestionsByID: fastSuggestionsByID,
                 ocrLines: ocrLines,
                 request: request,
                 clipRect: clipRect,
@@ -419,6 +511,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                     await executeDecisionEngine(
                         activeDecisionEngine: resolvedDecision,
                         decisionInput: decisionInput,
+                        fastSuggestionsByID: fastSuggestionsByID,
                         ocrLines: ocrLines,
                         request: request,
                         clipRect: clipRect,
@@ -445,6 +538,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                     await executeDecisionEngine(
                         activeDecisionEngine: decisionEngine,
                         decisionInput: decisionInput,
+                        fastSuggestionsByID: fastSuggestionsByID,
                         ocrLines: ocrLines,
                         request: request,
                         clipRect: clipRect,
@@ -482,6 +576,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             await executeDecisionEngine(
                 activeDecisionEngine: decisionEngine,
                 decisionInput: decisionInput,
+                fastSuggestionsByID: fastSuggestionsByID,
                 ocrLines: ocrLines,
                 request: request,
                 clipRect: clipRect,
@@ -524,6 +619,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
     private func executeDecisionEngine(
         activeDecisionEngine: any SemanticDecisionEngine,
         decisionInput: SemanticDecisionInput,
+        fastSuggestionsByID: [SuggestionID: RedactionSuggestion],
         ocrLines: [OCRLine],
         request: RedactionRequest,
         clipRect: PixelRect,
@@ -531,8 +627,9 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         skippedLineIndices: inout Set<Int>,
         continuation: AsyncThrowingStream<RedactionEvent, Error>.Continuation
     ) async {
-        guard !decisionInput.sceneGraph.candidatesByID.isEmpty else {
-            MosaLog.redaction.debug("skipped semantic decision inference: scene graph has no candidate nodes")
+        let hasProjectionSlots = !(decisionInput.aiProjection?.slotsByID.isEmpty ?? true)
+        guard hasProjectionSlots || !decisionInput.sceneGraph.candidatesByID.isEmpty else {
+            MosaLog.redaction.debug("skipped semantic decision inference: graph has no candidate slots")
             return
         }
 
@@ -543,6 +640,86 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             for try await event in activeDecisionEngine.decide(decisionInput) {
                 if Task.isCancelled { return }
                 switch event {
+                case let .envelope(envelope):
+                    guard let textGraph = decisionInput.textGraph,
+                          let ruleProjection = decisionInput.ruleProjection,
+                          let projection = decisionInput.aiProjection ?? decisionInput.richAIProjection
+                    else {
+                        continue
+                    }
+
+                    let verified = DecisionVerifier.verify(
+                        envelope: envelope,
+                        projection: projection,
+                        graph: textGraph,
+                        ruleResult: ruleProjection,
+                        ocrLines: ocrLines,
+                        engineID: activeDecisionEngine.id,
+                        config: request.config,
+                        thresholdPolicy: decisionInput.thresholdPolicy,
+                        allowsExplicitKeepOverride: decisionInput.allowsExplicitKeepOverride,
+                        customDirective: decisionInput.prompt.customDirective,
+                        clipRect: clipRect
+                    )
+
+                    var outgoingBatch: [RedactionSuggestion] = []
+
+                    // 1. 输出新校验通过的 AI 建议。
+                    for item in verified.suggestions where emittedSemanticIDs.insert(item.id).inserted {
+                        emittedIDs.insert(item.id)
+                        outgoingBatch.append(item)
+                    }
+
+                    // 2. 将 AI 通过 `keep` 纠偏取消的 Tier B 快速通道误报覆写为 `isEnabled: false`。
+                    for cancelledID in verified.cancelledFastSuggestionIDs {
+                        if let original = fastSuggestionsByID[cancelledID],
+                           emittedSemanticIDs.insert(cancelledID).inserted
+                        {
+                            outgoingBatch.append(
+                                RedactionSuggestion(
+                                    id: original.id,
+                                    regions: original.regions,
+                                    category: original.category,
+                                    source: .semantic(engineID: activeDecisionEngine.id.rawValue),
+                                    style: original.style,
+                                    reason: "AI 语境纠偏·已保留",
+                                    isEnabled: false
+                                )
+                            )
+                        }
+                    }
+
+                    // 3. 对 AI 确认的高置信人名/机构执行同屏实体一致性传播（经 LabelGuard 保护）。
+                    var propagationSeeds: [EntityPropagationPass.ConfirmedEntity] = []
+                    for hit in envelope.slotHits where hit.category == .personName || hit.category == .organization {
+                        if let slot = projection.slotsByID[hit.slotID],
+                           let text = slot.stitchedSpan?.logicalText
+                        {
+                            propagationSeeds.append(.init(text: text, category: hit.category))
+                        }
+                    }
+                    for spanHit in envelope.spanHits where spanHit.category == .personName || spanHit.category == .organization {
+                        propagationSeeds.append(.init(text: spanHit.text, category: spanHit.category))
+                    }
+                    let propagated = EntityPropagationPass.propagate(
+                        seeds: propagationSeeds,
+                        graph: textGraph,
+                        ruleResult: ruleProjection,
+                        ocrLines: ocrLines,
+                        existingSuggestionIDs: emittedIDs.union(emittedSemanticIDs),
+                        config: request.config,
+                        source: .semantic(engineID: activeDecisionEngine.id.rawValue),
+                        clipRect: clipRect
+                    )
+                    for item in propagated where emittedSemanticIDs.insert(item.id).inserted {
+                        emittedIDs.insert(item.id)
+                        outgoingBatch.append(item)
+                    }
+
+                    if !outgoingBatch.isEmpty {
+                        continuation.yield(.suggestions(outgoingBatch, stage: .semantic))
+                    }
+
                 case let .decisions(batch):
                     guard !batch.isEmpty else { continue }
                     let resolved = NodeDecisionResolver.resolve(

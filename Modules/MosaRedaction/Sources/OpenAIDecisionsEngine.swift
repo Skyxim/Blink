@@ -199,6 +199,94 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
 
     // MARK: - 批量问题构造与校准置信度解析（公开静态方法便于单测直测）
 
+    /// 基于新架构 `AIProjection` 为每个可打码槽位构造带图关系语境的决策问题数组（不含受保护标签与 Tier A 已遮罩项）。
+    public static func buildQuestions(
+        from projection: AIProjection,
+        maxQuestions: Int = maxQuestionsPerRequest
+    ) -> [DecisionsQuestionItem] {
+        var questions: [DecisionsQuestionItem] = []
+        let limit = max(1, maxQuestions)
+
+        for slotID in projection.slotsByID.keys.sorted() {
+            guard questions.count < limit, let slot = projection.slotsByID[slotID] else { break }
+            let contextDesc = projection.questionContextDescription(for: slot)
+            if slot.isVisual {
+                questions.append(
+                    DecisionsQuestionItem(
+                        id: "S\(slotID)",
+                        type: "predicate",
+                        question: "编号 [#\(slotID)]（\(contextDesc)）是否需要打码？",
+                        options: nil
+                    )
+                )
+            } else {
+                questions.append(
+                    DecisionsQuestionItem(
+                        id: "S\(slotID)",
+                        type: "choice",
+                        question: "编号 [#\(slotID)]（\(contextDesc)）应保留还是按哪一敏感类别打码？",
+                        options: choiceOptions
+                    )
+                )
+            }
+        }
+        return questions
+    }
+
+    /// 解析基于 `AIProjection` 发起的 Decisions 响应为 `ParsedDecisionEnvelope`。
+    public static func parseProjectionDecisionsResponse(
+        data: Data,
+        projection: AIProjection
+    ) throws -> ParsedDecisionEnvelope {
+        let envelope: DecisionsResponseEnvelope
+        do {
+            envelope = try JSONDecoder().decode(DecisionsResponseEnvelope.self, from: data)
+        } catch {
+            throw DecisionsAPIError.invalidResponse(error.localizedDescription)
+        }
+
+        var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
+        var keepSlotIDs: [Int] = []
+
+        for item in envelope.resolvedItems {
+            let trimmedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let numericStr = trimmedID.hasPrefix("S") || trimmedID.hasPrefix("s")
+                ? String(trimmedID.dropFirst())
+                : trimmedID
+            guard let slotID = Int(numericStr), let slot = projection.slotsByID[slotID] else { continue }
+            let confidence = min(max(item.resolvedConfidence, 0.0), 1.0)
+
+            if let boolAnswer = item.answer.boolValue {
+                if boolAnswer {
+                    let cat: SensitiveCategory = (slot.visualKind == .barcode) ? .barcode : .face
+                    slotHits.append(.init(slotID: slotID, category: cat, confidence: confidence))
+                } else if (1.0 - confidence) < 0.25 {
+                    keepSlotIDs.append(slotID)
+                }
+                continue
+            }
+
+            if let strAnswer = item.answer.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !strAnswer.isEmpty {
+                let lower = strAnswer.lowercased()
+                if lower == "keep" || lower == "safe" || lower == "false" || lower == "no" {
+                    if (1.0 - confidence) < 0.25 {
+                        keepSlotIDs.append(slotID)
+                    }
+                } else if let category = DecisionEnvelopeParser.mapCategory(lower) {
+                    slotHits.append(.init(slotID: slotID, category: category, confidence: confidence))
+                }
+            }
+        }
+
+        return ParsedDecisionEnvelope(
+            slotHits: slotHits,
+            spanHits: [],
+            columnHits: [],
+            keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
+            parsedLayer: 1
+        )
+    }
+
     /// 为场景图中的所有待判候选节点与表格列构造批量 `questions` 数组。
     public static func buildQuestions(
         from sceneGraph: ScreenSceneGraph,
@@ -359,7 +447,13 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         input: SemanticDecisionInput,
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
-        let questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+        let projection = input.aiProjection
+        let questions: [DecisionsQuestionItem]
+        if let projection, !projection.slotsByID.isEmpty {
+            questions = Self.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
+        } else {
+            questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+        }
         guard !questions.isEmpty else { return }
 
         let config: DecisionsAPIConfig
@@ -383,12 +477,21 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         }
 
         let apiKey = loadAPIKeySafely()
-        let sceneText = StructuredPromptSerializer.serialize(sceneGraph: input.sceneGraph)
-        let promptText = StructuredPromptSerializer.formatDecisionPrompt(
-            prompt: input.prompt,
-            sceneText: sceneText,
-            allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
-        )
+        let promptText: String
+        if let projection, !projection.slotsByID.isEmpty {
+            promptText = AIProjection.formatUserPrompt(
+                prompt: input.prompt,
+                chunkText: projection.renderedText,
+                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            )
+        } else {
+            let sceneText = StructuredPromptSerializer.serialize(sceneGraph: input.sceneGraph)
+            promptText = StructuredPromptSerializer.formatDecisionPrompt(
+                prompt: input.prompt,
+                sceneText: sceneText,
+                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            )
+        }
 
         var inputParts: [OpenAIDecisionsInputPart] = []
         if let somImage = input.somImageProvider?() {
@@ -429,13 +532,20 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
                 return
             }
 
-            let parsed = try Self.parseDecisionsResponse(
-                data: data,
-                sceneGraph: input.sceneGraph,
-                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
-            )
-            if !parsed.isEmpty {
-                continuation.yield(.decisions(parsed))
+            if let projection, !projection.slotsByID.isEmpty {
+                let env = try Self.parseProjectionDecisionsResponse(data: data, projection: projection)
+                if !env.isEmpty {
+                    continuation.yield(.envelope(env))
+                }
+            } else {
+                let parsed = try Self.parseDecisionsResponse(
+                    data: data,
+                    sceneGraph: input.sceneGraph,
+                    allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+                )
+                if !parsed.isEmpty {
+                    continuation.yield(.decisions(parsed))
+                }
             }
         } catch is CancellationError {
             return

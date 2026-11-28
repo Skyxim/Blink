@@ -138,6 +138,87 @@ struct CompactNodeDecisionsDTO: Sendable {
     var hits: [String]
 }
 
+/// 新架构 `@Generable` 局部片段裁决项。
+@Generable
+struct GroupedSpanDecisionDTO: Sendable {
+    @Guide(description: "槽位整数编号")
+    var id: Int
+
+    @Guide(description: "该槽位原文中的敏感子串")
+    var text: String
+
+    var category: SemanticCategoryDTO
+}
+
+/// 新架构按类别分组的 `@Generable` 强类型输出契约（免记字母码、由系统解码器强约束）。
+@Generable
+struct GroupedNodeDecisionsDTO: Sendable {
+    @Guide(description: "人名槽位编号列表", .maximumCount(32))
+    var personName: [Int]
+
+    @Guide(description: "电话槽位编号列表", .maximumCount(16))
+    var phone: [Int]
+
+    @Guide(description: "邮箱槽位编号列表", .maximumCount(16))
+    var email: [Int]
+
+    @Guide(description: "含街道门牌的详细住址槽位编号列表（不含国家/州/城市）", .maximumCount(16))
+    var address: [Int]
+
+    @Guide(description: "证件号槽位编号列表", .maximumCount(16))
+    var idNumber: [Int]
+
+    @Guide(description: "金额/薪资/银行卡/账号槽位编号列表", .maximumCount(32))
+    var financial: [Int]
+
+    @Guide(description: "密钥/密码/令牌槽位编号列表", .maximumCount(16))
+    var credential: [Int]
+
+    @Guide(description: "内网主机或IP槽位编号列表", .maximumCount(16))
+    var internalHost: [Int]
+
+    @Guide(description: "非公开组织/群名槽位编号列表（不含知名公共品牌）", .maximumCount(16))
+    var organization: [Int]
+
+    @Guide(description: "头像/人脸/二维码槽位编号列表", .maximumCount(16))
+    var faceOrQR: [Int]
+
+    @Guide(description: "其他按要求打码的槽位编号列表", .maximumCount(16))
+    var other: [Int]
+
+    @Guide(description: "仅需打码长正文其中局部时的片段列表", .maximumCount(16))
+    var spans: [GroupedSpanDecisionDTO]
+
+    @Guide(description: "需取消预选误报或按指令保留的槽位编号列表", .maximumCount(16))
+    var keep: [Int]
+
+    func toParsedEnvelope() -> ParsedDecisionEnvelope {
+        var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
+        for id in personName { slotHits.append(.init(slotID: id, category: .personName)) }
+        for id in phone { slotHits.append(.init(slotID: id, category: .phone)) }
+        for id in email { slotHits.append(.init(slotID: id, category: .email)) }
+        for id in address { slotHits.append(.init(slotID: id, category: .address)) }
+        for id in idNumber { slotHits.append(.init(slotID: id, category: .idNumber)) }
+        for id in financial { slotHits.append(.init(slotID: id, category: .financial)) }
+        for id in credential { slotHits.append(.init(slotID: id, category: .credential)) }
+        for id in internalHost { slotHits.append(.init(slotID: id, category: .internalHost)) }
+        for id in organization { slotHits.append(.init(slotID: id, category: .organization)) }
+        for id in faceOrQR { slotHits.append(.init(slotID: id, category: .face)) }
+        for id in other { slotHits.append(.init(slotID: id, category: .custom)) }
+
+        let spanHits = spans.map {
+            ParsedSpanDecision(slotID: $0.id, text: $0.text, category: $0.category.sensitiveCategory)
+        }
+        return ParsedDecisionEnvelope(
+            slotHits: slotHits,
+            spanHits: spanHits,
+            columnHits: [],
+            keepSlotIDs: Array(Set(keep)).sorted(),
+            parsedLayer: 1
+        )
+    }
+}
+
 // MARK: - 分块工具（纯函数可单测）
 
 /// 将带行号文本按 token 预算切块（块间重叠 1 行），并对超长单行按字符窗口拆分。
@@ -343,6 +424,17 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
         input: SemanticDecisionInput,
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
+        // 新架构优先路径：基于纯图关系还原的 `AIProjection` + 强类型分组 `@Generable`。
+        if let projection = input.richAIProjection ?? input.aiProjection, !projection.slotsByID.isEmpty {
+            await executeProjectionDecisions(
+                projection: projection,
+                compactFallback: input.aiProjection,
+                input: input,
+                continuation: continuation
+            )
+            return
+        }
+
         guard !input.sceneGraph.candidatesByID.isEmpty else { return }
 
         let availabilityStatus = await detailedAvailability()
@@ -404,6 +496,179 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
         if !skippedLineIndices.isEmpty, !Task.isCancelled {
             continuation.yield(.degraded(.guardrailSkippedLines(indices: skippedLineIndices.sorted())))
         }
+    }
+
+    private enum ProjectionChunkOutcome {
+        case envelope(ParsedDecisionEnvelope)
+        case guardrailSkipped
+        case stopWithDegrade(DegradeReason)
+        case cancelled
+    }
+
+    private func executeProjectionDecisions(
+        projection: AIProjection,
+        compactFallback: AIProjection?,
+        input: SemanticDecisionInput,
+        continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
+    ) async {
+        let availabilityStatus = await detailedAvailability()
+        if case let .unavailable(reason) = availabilityStatus {
+            continuation.yield(.degraded(reason))
+            return
+        }
+
+        let model = SystemLanguageModel(useCase: .general)
+        let budget = computeProjectionChunkTokenBudget(model: model, prompt: input.prompt)
+        // 若 rich 档超出单块预算而 compact 档可单块装下，自动降档为 compact 以保留整页上下文。
+        let activeProjection: AIProjection = {
+            if let compactFallback,
+               SemanticChunker.estimateTokenCount(projection.renderedText) > budget,
+               SemanticChunker.estimateTokenCount(compactFallback.renderedText) <= budget
+            {
+                return compactFallback
+            }
+            return projection
+        }()
+
+        let chunks = activeProjection.makeChunks(maxTokensPerChunk: budget)
+        guard !chunks.isEmpty else { return }
+
+        let clock = ContinuousClock()
+        let totalDeadline = clock.now + totalTimeout
+        var skippedLineIndices: Set<Int> = []
+        var abortedByFatalDegrade = false
+
+        for chunk in chunks {
+            if Task.isCancelled || abortedByFatalDegrade { break }
+            let remaining = totalDeadline - clock.now
+            if remaining <= .zero {
+                continuation.yield(.degraded(.timeout))
+                break
+            }
+
+            let effectiveTimeout = remaining < chunkSoftTimeout ? remaining : chunkSoftTimeout
+            let outcome = await runSingleProjectionChunk(
+                chunk: chunk,
+                model: model,
+                input: input,
+                timeout: effectiveTimeout,
+                allowRateLimitRetry: true
+            )
+
+            switch outcome {
+            case let .envelope(env):
+                if !env.isEmpty {
+                    continuation.yield(.envelope(env))
+                }
+            case .guardrailSkipped:
+                skippedLineIndices.formUnion(chunk.lineIndices)
+            case let .stopWithDegrade(reason):
+                continuation.yield(.degraded(reason))
+                abortedByFatalDegrade = true
+            case .cancelled:
+                abortedByFatalDegrade = true
+            }
+        }
+
+        if !skippedLineIndices.isEmpty, !Task.isCancelled {
+            continuation.yield(.degraded(.guardrailSkippedLines(indices: skippedLineIndices.sorted())))
+        }
+    }
+
+    private func runSingleProjectionChunk(
+        chunk: AIProjectionChunk,
+        model: SystemLanguageModel,
+        input: SemanticDecisionInput,
+        timeout: Duration,
+        allowRateLimitRetry: Bool
+    ) async -> ProjectionChunkOutcome {
+        if Task.isCancelled { return .cancelled }
+
+        let userPrompt = AIProjection.formatUserPrompt(
+            prompt: input.prompt,
+            chunkText: chunk.text,
+            allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+        )
+        let instructions = AIProjection.systemInstructions
+
+        do {
+            let dto: GroupedNodeDecisionsDTO? = try await withThrowingTaskGroup(of: GroupedNodeDecisionsDTO?.self) { group in
+                group.addTask {
+                    let session = LanguageModelSession(model: model, instructions: instructions)
+                    let options = Self.makeGreedyGenerationOptions()
+                    let response = try await session.respond(
+                        to: userPrompt,
+                        generating: GroupedNodeDecisionsDTO.self,
+                        options: options
+                    )
+                    return response.content
+                }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    return nil
+                }
+                guard let first = try await group.next() else {
+                    group.cancelAll()
+                    return nil
+                }
+                group.cancelAll()
+                guard let resolvedDTO = first else {
+                    throw ChunkTimeoutError.timedOut
+                }
+                return resolvedDTO
+            }
+
+            if let dto {
+                return .envelope(dto.toParsedEnvelope())
+            }
+            return .envelope(ParsedDecisionEnvelope())
+        } catch {
+            switch classifyError(error) {
+            case .cancelled:
+                return .cancelled
+            case .timedOut:
+                return .stopWithDegrade(.timeout)
+            case .unsupportedLanguage:
+                return .stopWithDegrade(.unsupportedLanguage)
+            case .guardrailOrRefusal:
+                return .guardrailSkipped
+            case .transientResourceLimit:
+                if allowRateLimitRetry {
+                    do {
+                        try await Task.sleep(for: .milliseconds(350))
+                    } catch {
+                        return .cancelled
+                    }
+                    return await runSingleProjectionChunk(
+                        chunk: chunk,
+                        model: model,
+                        input: input,
+                        timeout: timeout,
+                        allowRateLimitRetry: false
+                    )
+                }
+                return .stopWithDegrade(.rateLimitedOrBusy)
+            case .contextWindowExceeded:
+                return .stopWithDegrade(.semanticError(message: "当前页面内容超出端侧模型上下文上限"))
+            case let .other(message):
+                return .stopWithDegrade(.semanticError(message: message))
+            }
+        }
+    }
+
+    private func computeProjectionChunkTokenBudget(
+        model: SystemLanguageModel,
+        prompt: ResolvedPrompt
+    ) -> Int {
+        let contextSize = model.contextSize
+        let instructionsTokens = SemanticChunker.estimateTokenCount(AIProjection.systemInstructions)
+        let headerTokens = SemanticChunker.estimateTokenCount(
+            AIProjection.formatUserPrompt(prompt: prompt, chunkText: "", allowsExplicitKeepOverride: true)
+        )
+        // 分组 @Generable Schema + 预期输出预留约 520 tokens。
+        let overhead = instructionsTokens + headerTokens + 520
+        let remaining = max(256, contextSize - overhead)
+        return max(256, Int(Double(remaining) * 0.72))
     }
 
     private enum DecisionChunkOutcome {

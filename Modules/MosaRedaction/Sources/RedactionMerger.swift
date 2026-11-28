@@ -397,7 +397,7 @@ public enum RedactionMerger {
 
     // MARK: - 内部辅助
 
-    private static func stableID(prefix: String, payload: String) -> SuggestionID {
+    static func stableID(prefix: String, payload: String) -> SuggestionID {
         let digest = SHA256.hash(data: Data(payload.utf8))
         let hexPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         return SuggestionID("\(prefix)-\(hexPrefix)")

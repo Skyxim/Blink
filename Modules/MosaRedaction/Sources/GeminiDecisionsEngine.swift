@@ -162,7 +162,13 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         input: SemanticDecisionInput,
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
-        let questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+        let projection = input.aiProjection
+        let questions: [DecisionsQuestionItem]
+        if let projection, !projection.slotsByID.isEmpty {
+            questions = OpenAIDecisionsEngine.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
+        } else {
+            questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+        }
         guard !questions.isEmpty else { return }
 
         let config: DecisionsAPIConfig
@@ -186,12 +192,21 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         }
 
         let apiKey = loadAPIKeySafely()
-        let sceneText = StructuredPromptSerializer.serialize(sceneGraph: input.sceneGraph)
-        let promptText = StructuredPromptSerializer.formatDecisionPrompt(
-            prompt: input.prompt,
-            sceneText: sceneText,
-            allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
-        )
+        let promptText: String
+        if let projection, !projection.slotsByID.isEmpty {
+            promptText = AIProjection.formatUserPrompt(
+                prompt: input.prompt,
+                chunkText: projection.renderedText,
+                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            )
+        } else {
+            let sceneText = StructuredPromptSerializer.serialize(sceneGraph: input.sceneGraph)
+            promptText = StructuredPromptSerializer.formatDecisionPrompt(
+                prompt: input.prompt,
+                sceneText: sceneText,
+                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            )
+        }
 
         var parts: [GeminiPart] = []
         if let somImage = input.somImageProvider?() {
@@ -231,13 +246,20 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
                 return
             }
 
-            let parsed = try Self.parseDecisionsResponse(
-                data: data,
-                sceneGraph: input.sceneGraph,
-                allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
-            )
-            if !parsed.isEmpty {
-                continuation.yield(.decisions(parsed))
+            if let projection, !projection.slotsByID.isEmpty {
+                let env = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(data: data, projection: projection)
+                if !env.isEmpty {
+                    continuation.yield(.envelope(env))
+                }
+            } else {
+                let parsed = try Self.parseDecisionsResponse(
+                    data: data,
+                    sceneGraph: input.sceneGraph,
+                    allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+                )
+                if !parsed.isEmpty {
+                    continuation.yield(.decisions(parsed))
+                }
             }
         } catch is CancellationError {
             return

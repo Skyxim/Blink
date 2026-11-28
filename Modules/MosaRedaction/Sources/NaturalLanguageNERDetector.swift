@@ -72,8 +72,36 @@ public struct NaturalLanguageNERDetector: Sendable {
                     return true
                 }
                 let candidate = String(text[cleanedRange])
-                guard shouldAcceptCandidate(candidate, category: mapped.category) else {
+                guard Self.passesBasicCandidateFilter(candidate, category: mapped.category) else {
                     return true
+                }
+
+                // 地理三级分级：国家/州/省/城市默认不打码，POI 仅作待确认建议，细粒度住址才默认启用。
+                var isEnabled = true
+                var reason = mapped.reason
+                if mapped.category == .address {
+                    switch GeoGranularityClassifier.classify(candidate, in: text) {
+                    case .macroRegion:
+                        return true
+                    case .poi:
+                        isEnabled = false
+                        reason = "自然语言识别：疑似地点（待确认）"
+                    case .fineAddress:
+                        isEnabled = true
+                    }
+                } else if mapped.category == .organization {
+                    if PublicEntityGuard.isPublicBrandOrOrganization(candidate)
+                        || GeoGranularityClassifier.isPureMacroRegion(candidate)
+                    {
+                        return true
+                    }
+                } else if mapped.category == .personName {
+                    if PublicEntityGuard.isPublicBrandOrOrganization(candidate)
+                        || GeoGranularityClassifier.isPureMacroRegion(candidate)
+                        || FieldLabelLexicon.isKnownFieldLabel(candidate)
+                    {
+                        return true
+                    }
                 }
 
                 matches.append(
@@ -82,8 +110,8 @@ public struct NaturalLanguageNERDetector: Sendable {
                         category: mapped.category,
                         source: .rule(ruleID: Self.ruleID),
                         style: config.resolvedStyle(for: mapped.category),
-                        reason: mapped.reason,
-                        isEnabled: true,
+                        reason: reason,
+                        isEnabled: isEnabled,
                         spans: [LineSpan(lineIndex: line.index, range: cleanedRange)],
                         matchedText: candidate
                     )
@@ -154,7 +182,11 @@ public struct NaturalLanguageNERDetector: Sendable {
         character.unicodeScalars.allSatisfy { set.contains($0) }
     }
 
-    private func shouldAcceptCandidate(_ candidate: String, category: SensitiveCategory) -> Bool {
+    /// 供 `RuleProjection` 与独立 NER 共用的基础停用词、代码符号与短词过滤逻辑。
+    public static func passesBasicCandidateFilter(
+        _ candidate: String,
+        category: SensitiveCategory = .personName
+    ) -> Bool {
         // 1. 过滤单字误报。
         guard candidate.count >= 2 else { return false }
 
@@ -182,7 +214,7 @@ public struct NaturalLanguageNERDetector: Sendable {
             guard candidate.count >= 3 else { return false }
 
             // 若无空格且出现内部驼峰（如 `RedactionPipeline`），大概率是代码符号而非真实人名/组织。
-            if !candidate.contains(" "), looksLikeCodeIdentifier(candidate) {
+            if !candidate.contains(" "), looksLikeCodeIdentifierStatic(candidate) {
                 return false
             }
 
@@ -201,6 +233,25 @@ public struct NaturalLanguageNERDetector: Sendable {
         }
 
         return true
+    }
+
+    private static func looksLikeCodeIdentifierStatic(_ token: String) -> Bool {
+        var sawLower = false
+        for (index, ch) in token.enumerated() {
+            if ch.isLowercase {
+                sawLower = true
+            } else if ch.isUppercase, index > 0, sawLower {
+                if token.hasPrefix("Mc") || token.hasPrefix("Mac") {
+                    return false
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func shouldAcceptCandidate(_ candidate: String, category: SensitiveCategory) -> Bool {
+        Self.passesBasicCandidateFilter(candidate, category: category)
     }
 
     private func looksLikeCodeIdentifier(_ token: String) -> Bool {

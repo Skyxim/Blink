@@ -131,10 +131,11 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         }
     }
 
-    // MARK: - 极简节点决策推理执行（max_tokens = 128 + 2 路受控并发分块）
+    // MARK: - 节点与分组 JSON 决策推理执行（端点能力协商 + 动态 max_tokens + 思考预算自愈）
 
     private enum DecisionChunkOutcome: Sendable {
         case decisions([NodeDecision])
+        case envelope(ParsedDecisionEnvelope)
         case cancelled
         case degraded(DegradeReason)
     }
@@ -143,6 +144,16 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         input: SemanticDecisionInput,
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
+        // 新架构优先路径：基于纯图关系还原的 `AIProjection` + 英文分组 JSON + 端点逐级协商。
+        if let projection = input.aiProjection, !projection.slotsByID.isEmpty {
+            await executeProjectionDecisions(
+                projection: projection,
+                input: input,
+                continuation: continuation
+            )
+            return
+        }
+
         guard !input.sceneGraph.candidatesByID.isEmpty else { return }
 
         let config: OpenAICompatibleConfig
@@ -196,12 +207,17 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 apiKey: apiKey,
-                timeout: timeout
+                timeout: timeout,
+                candidateCount: onlyChunk.candidateNodeIDs.count
             )
             switch outcome {
             case let .decisions(batch):
                 if !batch.isEmpty {
                     continuation.yield(.decisions(batch))
+                }
+            case let .envelope(env):
+                if !env.isEmpty {
+                    continuation.yield(.envelope(env))
                 }
             case .cancelled:
                 return
@@ -224,6 +240,7 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                     sceneText: chunk.text,
                     allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
                 )
+                let count = chunk.candidateNodeIDs.count
                 group.addTask {
                     await self.executeSingleDecisionChunk(
                         url: completionsURL,
@@ -231,7 +248,8 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                         systemPrompt: systemPrompt,
                         userPrompt: userPrompt,
                         apiKey: apiKey,
-                        timeout: timeout
+                        timeout: timeout,
+                        candidateCount: count
                     )
                 }
             }
@@ -251,6 +269,11 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                         continuation.yield(.decisions(batch))
                     }
                     enqueueNext()
+                case let .envelope(env):
+                    if !env.isEmpty {
+                        continuation.yield(.envelope(env))
+                    }
+                    enqueueNext()
                 case .cancelled:
                     group.cancelAll()
                     return
@@ -263,15 +286,199 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         }
     }
 
+    private func executeProjectionDecisions(
+        projection: AIProjection,
+        input: SemanticDecisionInput,
+        continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
+    ) async {
+        let config: OpenAICompatibleConfig
+        if let overrideConfig = input.openAIConfig {
+            config = overrideConfig
+        } else {
+            config = await configProvider()
+        }
+        if case let .unavailable(reason) = Self.evaluateAvailability(for: config) {
+            continuation.yield(.degraded(reason))
+            return
+        }
+
+        let baseURL: URL
+        do {
+            baseURL = try Self.validatedBaseURL(from: config.baseURL)
+        } catch {
+            continuation.yield(.degraded(.aiUnavailable(message: error.localizedDescription)))
+            return
+        }
+
+        let apiKey: String?
+        do {
+            apiKey = try secretStore.loadAPIKey(account: secretAccount)
+        } catch {
+            MosaLog.redaction.error("failed to load api key from keychain: \(error.localizedDescription)")
+            apiKey = nil
+        }
+
+        let chunks = projection.makeChunks(maxTokensPerChunk: chunkTokenBudget)
+        guard !chunks.isEmpty else { return }
+
+        let completionsURL = Self.endpointURL(base: baseURL, pathComponent: "chat/completions")
+        let modelName = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timeout = TimeInterval(max(5, config.timeoutSeconds))
+        let cacheKey = EndpointCapabilityCache.Key(baseURL: baseURL, modelName: modelName)
+
+        let concurrencyLimit = min(maxConcurrentChunks, chunks.count)
+        await withTaskGroup(of: DecisionChunkOutcome.self) { group in
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard nextIndex < chunks.count else { return }
+                let chunk = chunks[nextIndex]
+                nextIndex += 1
+                let userPrompt = AIProjection.formatUserPrompt(
+                    prompt: input.prompt,
+                    chunkText: chunk.text,
+                    allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+                )
+                let slotCount = chunk.slotIDs.count
+                group.addTask {
+                    await self.executeSingleProjectionChunk(
+                        url: completionsURL,
+                        cacheKey: cacheKey,
+                        modelName: modelName,
+                        userPrompt: userPrompt,
+                        slotCount: slotCount,
+                        apiKey: apiKey,
+                        timeout: timeout
+                    )
+                }
+            }
+
+            for _ in 0 ..< concurrencyLimit {
+                enqueueNext()
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                switch outcome {
+                case let .envelope(env):
+                    if !env.isEmpty {
+                        continuation.yield(.envelope(env))
+                    }
+                    enqueueNext()
+                case let .decisions(batch):
+                    if !batch.isEmpty {
+                        continuation.yield(.decisions(batch))
+                    }
+                    enqueueNext()
+                case .cancelled:
+                    group.cancelAll()
+                    return
+                case let .degraded(reason):
+                    continuation.yield(.degraded(reason))
+                    group.cancelAll()
+                    return
+                }
+            }
+        }
+    }
+
+    private func executeSingleProjectionChunk(
+        url: URL,
+        cacheKey: EndpointCapabilityCache.Key,
+        modelName: String,
+        userPrompt: String,
+        slotCount: Int,
+        apiKey: String?,
+        timeout: TimeInterval
+    ) async -> DecisionChunkOutcome {
+        if Task.isCancelled { return .cancelled }
+
+        let dynamicMaxTokens = min(1024, max(160, 96 + 8 * slotCount))
+        var formatTier = await EndpointCapabilityCache.shared.responseFormatTier(for: cacheKey)
+        var thinkingMode = await EndpointCapabilityCache.shared.thinkingMode(for: cacheKey)
+
+        // 逐级协商 response_format（json_schema → json_object → none）并在思考耗尽预算时关闭思考重试 1 次。
+        var retriedThinkingExhaustion = false
+        while true {
+            if Task.isCancelled { return .cancelled }
+            do {
+                let effectiveUserPrompt = (thinkingMode == .noThinkSuffix)
+                    ? "\(userPrompt)\n/no_think"
+                    : userPrompt
+
+                let result = try await sendNegotiatedChatCompletion(
+                    url: url,
+                    modelName: modelName,
+                    systemPrompt: AIProjection.systemInstructions,
+                    userPrompt: effectiveUserPrompt,
+                    apiKey: apiKey,
+                    timeout: timeout,
+                    formatTier: formatTier,
+                    thinkingMode: thinkingMode,
+                    maxTokens: dynamicMaxTokens
+                )
+
+                // 检测推理/思考模型耗尽输出预算导致 content 为空的情况。
+                if result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   result.finishReason == "length" || result.hasReasoningContent,
+                   !retriedThinkingExhaustion
+                {
+                    retriedThinkingExhaustion = true
+                    thinkingMode = (thinkingMode == .standard) ? .noThinkSuffix : .reasoningEffortMinimal
+                    await EndpointCapabilityCache.shared.setThinkingMode(thinkingMode, for: cacheKey)
+                    MosaLog.redaction.info("openai-compatible exhausted token budget in thinking, retrying with thinking control")
+                    continue
+                }
+
+                await EndpointCapabilityCache.shared.setResponseFormatTier(formatTier, for: cacheKey)
+                let envelope = DecisionEnvelopeParser.parse(result.content)
+                return .envelope(envelope)
+            } catch let OpenAICompatibleError.httpError(statusCode, _) where statusCode == 400 || statusCode == 422 {
+                // 优先降级思考控制参数，再逐级降级 response_format。
+                if thinkingMode != .standard && thinkingMode != .noThinkSuffix {
+                    thinkingMode = .noThinkSuffix
+                    await EndpointCapabilityCache.shared.setThinkingMode(thinkingMode, for: cacheKey)
+                    continue
+                }
+                if let fallbackTier = formatTier.nextFallback {
+                    formatTier = fallbackTier
+                    await EndpointCapabilityCache.shared.setResponseFormatTier(fallbackTier, for: cacheKey)
+                    continue
+                }
+                return .degraded(.semanticError(message: "端点返回 HTTP \(statusCode)"))
+            } catch is CancellationError {
+                return .cancelled
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return .cancelled
+            } catch let urlError as URLError where urlError.code == .timedOut {
+                MosaLog.redaction.warning("openai-compatible projection decision timed out")
+                return .degraded(.timeout)
+            } catch OpenAICompatibleError.rateLimited {
+                return .degraded(.rateLimitedOrBusy)
+            } catch let error as OpenAICompatibleError {
+                MosaLog.redaction.error("openai-compatible projection inference failed: \(error.localizedDescription)")
+                return .degraded(.semanticError(message: error.localizedDescription))
+            } catch {
+                MosaLog.redaction.error("openai-compatible projection parse failed: \(error.localizedDescription)")
+                return .degraded(.semanticError(message: error.localizedDescription))
+            }
+        }
+    }
+
     private func executeSingleDecisionChunk(
         url: URL,
         modelName: String,
         systemPrompt: String,
         userPrompt: String,
         apiKey: String?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        candidateCount: Int
     ) async -> DecisionChunkOutcome {
         if Task.isCancelled { return .cancelled }
+        let dynamicMaxTokens = min(512, max(160, 96 + 6 * candidateCount))
         do {
             let content = try await sendChatCompletion(
                 url: url,
@@ -281,7 +488,7 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                 apiKey: apiKey,
                 timeout: timeout,
                 includeResponseFormat: false,
-                maxTokensOverride: 128
+                maxTokensOverride: dynamicMaxTokens
             )
             return .decisions(CompactDecisionParser.parse(content))
         } catch is CancellationError {
@@ -589,6 +796,137 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         }
     }
 
+    private struct NegotiatedCompletionResult: Sendable {
+        let content: String
+        let finishReason: String?
+        let hasReasoningContent: Bool
+    }
+
+    private func sendNegotiatedChatCompletion(
+        url: URL,
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        apiKey: String?,
+        timeout: TimeInterval,
+        formatTier: EndpointResponseFormatTier,
+        thinkingMode: EndpointThinkingMode,
+        maxTokens: Int
+    ) async throws -> NegotiatedCompletionResult {
+        var payload: [String: Any] = [
+            "model": modelName,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt],
+            ],
+            "temperature": 0,
+            "max_tokens": maxTokens,
+        ]
+
+        switch formatTier {
+        case .jsonSchemaStrict:
+            payload["response_format"] = Self.groupedDecisionsStrictJSONSchemaResponseFormat()
+        case .jsonObject:
+            payload["response_format"] = ["type": "json_object"]
+        case .none:
+            break
+        }
+
+        switch thinkingMode {
+        case .standard, .noThinkSuffix:
+            break
+        case .reasoningEffortMinimal:
+            payload["reasoning_effort"] = "minimal"
+        case .chatTemplateDisableThinking:
+            payload["chat_template_kwargs"] = ["enable_thinking": false]
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        Self.applyAuthorizationHeader(to: &request, apiKey: apiKey)
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw OpenAICompatibleError.invalidResponse("non-http response")
+        }
+        guard (200 ... 299).contains(httpResponse.statusCode) else {
+            throw Self.mapHTTPError(statusCode: httpResponse.statusCode, data: data)
+        }
+
+        let decoded: ChatCompletionResponse
+        do {
+            decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        } catch {
+            throw OpenAICompatibleError.invalidResponse(error.localizedDescription)
+        }
+        guard let choice = decoded.choices.first else {
+            throw OpenAICompatibleError.invalidResponse("choices is empty")
+        }
+        let content = choice.message.content?.joinedText ?? ""
+        let hasReasoning = !(choice.message.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return NegotiatedCompletionResult(
+            content: content,
+            finishReason: choice.finishReason,
+            hasReasoningContent: hasReasoning
+        )
+    }
+
+    /// 构造 OpenAI Structured Outputs `strict: true` 的分组 JSON Schema。
+    private static func groupedDecisionsStrictJSONSchemaResponseFormat() -> [String: Any] {
+        let intArray: [String: Any] = ["type": "array", "items": ["type": "integer"]]
+        let spanItem: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "id": ["type": "integer"],
+                "text": ["type": "string"],
+                "type": [
+                    "type": "string",
+                    "enum": [
+                        "person_name", "phone", "email", "address", "id_number",
+                        "account", "money", "credential", "internal_host", "organization", "other",
+                    ],
+                ],
+            ],
+            "required": ["id", "text", "type"],
+            "additionalProperties": false,
+        ]
+        let properties: [String: Any] = [
+            "person_name": intArray,
+            "phone": intArray,
+            "email": intArray,
+            "address": intArray,
+            "id_number": intArray,
+            "account": intArray,
+            "money": intArray,
+            "credential": intArray,
+            "internal_host": intArray,
+            "organization": intArray,
+            "face_or_qr": intArray,
+            "other": intArray,
+            "spans": ["type": "array", "items": spanItem],
+            "columns": ["type": "array", "items": ["type": "string"]],
+            "keep": intArray,
+        ]
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": properties,
+            "required": Array(properties.keys).sorted(),
+            "additionalProperties": false,
+        ]
+        return [
+            "type": "json_schema",
+            "json_schema": [
+                "name": "mosa_redaction_decisions",
+                "strict": true,
+                "schema": schema,
+            ],
+        ]
+    }
+
     private func sendChatCompletion(
         url: URL,
         modelName: String,
@@ -823,10 +1161,22 @@ private struct ChatCompletionRequest: Encodable {
 private struct ChatCompletionResponse: Decodable {
     struct Choice: Decodable {
         let message: AssistantMessage
+        let finishReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case message
+            case finishReason = "finish_reason"
+        }
     }
 
     struct AssistantMessage: Decodable {
         let content: MessageContent?
+        let reasoningContent: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case content
+            case reasoningContent = "reasoning_content"
+        }
     }
 
     enum MessageContent: Decodable {
