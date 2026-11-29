@@ -477,16 +477,45 @@ struct SpatialGraphRedactionTests {
         let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: fullSize, cropRect: clipRect)
         let ruleResult = RuleProjection.analyze(graph: graph, ocrLines: lines, config: .default)
 
-        // 1. 快速通道合并后，3 次「王健」+ 1 次「李明」必须全部产出独立启用建议（不得因缺少行号发生 ID 碰撞而吞掉 2 次王健）。
+        // 1. 构造确定性的多行同名快速命中（不依赖 CI 宿主机是否预装中文 NLTagger 资产），
+        // 验证 `mergeFastChannel` 对 3 次「王健」+ 1 次「李明」全部产出独立启用建议，绝不因缺少行号发生 ID 碰撞而吞掉。
+        let deterministicSenderMatches: [RuleMatch] = [10, 12, 15, 17].compactMap { lineIdx -> RuleMatch? in
+            guard let line = lines.first(where: { $0.index == lineIdx }) else { return nil }
+            let fullRange = line.text.startIndex ..< line.text.endIndex
+            return RuleMatch(
+                ruleID: NaturalLanguageNERDetector.ruleID,
+                category: .personName,
+                source: .rule(ruleID: NaturalLanguageNERDetector.ruleID),
+                style: .pixelate,
+                reason: "人名（本地实体）",
+                isEnabled: true,
+                spans: [LineSpan(lineIndex: lineIdx, range: fullRange)],
+                matchedText: line.text
+            )
+        }
         let mergedFast = RedactionMerger.mergeFastChannel(
             visualDetections: [],
-            ruleMatches: ruleResult.fastRuleMatches,
+            ruleMatches: deterministicSenderMatches,
             ocrLines: lines,
             clipRect: clipRect
         )
         let fastEnabledPerson = mergedFast.filter { $0.category == .personName && $0.isEnabled }
-        #expect(fastEnabledPerson.count >= 4)
-        #expect(Set(fastEnabledPerson.map(\.id)).count == fastEnabledPerson.count)
+        #expect(fastEnabledPerson.count == 4)
+        #expect(Set(fastEnabledPerson.map(\.id)).count == 4)
+
+        // 同屏实体传播以「王健」为种子，也必须独立命中全部 3 行并生成 3 个不同 ID。
+        let propagatedWang = EntityPropagationPass.propagate(
+            seeds: [.init(text: "王健", category: .personName)],
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            existingSuggestionIDs: [],
+            config: .default,
+            source: .semantic(engineID: EngineID.openAIDecisions.rawValue),
+            clipRect: clipRect
+        )
+        #expect(propagatedWang.count == 3)
+        #expect(Set(propagatedWang.map(\.id)).count == 3)
 
         // 2. 发言人名称与紧邻消息气泡必须归属同一空间区块（不再割裂为孤立单行块）。
         func nodeID(forLine lineIndex: Int) -> GraphNodeID? {
@@ -501,41 +530,59 @@ struct SpatialGraphRedactionTests {
             }
         }
 
-        // 3. `activeFastSuggestionIDs` 为空（模拟跳过快速通道且无缓存）时绝不标 `*`，有实际启用建议时才标 `*`。
+        // 3. `activeFastSuggestionIDs` 为空（模拟跳过快速通道且无缓存）时绝不标 `*`；
+        // 使用确定性字段锚定命中验证有实际启用建议时才标 `*`。
+        let anchoredLines = [
+            OCRLine(index: 0, text: "姓名: 王健", bounds: PixelRect(x: 40, y: 60, width: 160, height: 22)),
+        ]
+        let anchoredGraph = ScreenTextGraphBuilder.build(ocrLines: anchoredLines, imageSize: fullSize, cropRect: clipRect)
+        let anchoredRule = RuleProjection.analyze(graph: anchoredGraph, ocrLines: anchoredLines, config: .default)
+        let anchoredFast = RedactionMerger.mergeFastChannel(
+            visualDetections: [],
+            ruleMatches: anchoredRule.fastRuleMatches,
+            ocrLines: anchoredLines,
+            clipRect: clipRect
+        )
         let projNoFast = AIProjection.build(
-            graph: graph,
-            ruleResult: ruleResult,
-            ocrLines: lines,
+            graph: anchoredGraph,
+            ruleResult: anchoredRule,
+            ocrLines: anchoredLines,
             visualDetections: [],
             activeFastSuggestionIDs: []
         )
         #expect(projNoFast.slotsByID.values.allSatisfy { !$0.isPreSelectedTierB })
 
-        let activeFastIDs = Set(mergedFast.filter(\.isEnabled).map(\.id))
-        let projWithFast = AIProjection.build(
+        let projWithAnchoredFast = AIProjection.build(
+            graph: anchoredGraph,
+            ruleResult: anchoredRule,
+            ocrLines: anchoredLines,
+            visualDetections: [],
+            activeFastSuggestionIDs: Set(anchoredFast.filter(\.isEnabled).map(\.id))
+        )
+        #expect(projWithAnchoredFast.slotsByID.values.contains(where: { $0.maskedDisplayText == "王健" && $0.isPreSelectedTierB }))
+
+        // 4. Decisions API 的单槽位问题上下文必须清晰描述聊天发言人、会话列表标题与引用回复前缀。
+        let projChat = AIProjection.build(
             graph: graph,
             ruleResult: ruleResult,
             ocrLines: lines,
             visualDetections: [],
-            activeFastSuggestionIDs: activeFastIDs
+            activeFastSuggestionIDs: Set(mergedFast.filter(\.isEnabled).map(\.id))
         )
-
-        // 4. Decisions API 的单槽位问题上下文必须清晰描述聊天发言人、会话列表标题与引用回复前缀。
-        let wangSlots = projWithFast.slotsByID.values.filter { $0.maskedDisplayText == "王健" }
+        let wangSlots = projChat.slotsByID.values.filter { $0.maskedDisplayText == "王健" }
         #expect(wangSlots.count == 3)
-        #expect(wangSlots.allSatisfy { $0.isPreSelectedTierB })
-        #expect(wangSlots.contains(where: { projWithFast.questionContextDescription(for: $0).contains("正上方") }))
+        #expect(wangSlots.contains(where: { projChat.questionContextDescription(for: $0).contains("正上方") }))
 
-        let quoteSlot = projWithFast.slotsByID.values.first { $0.maskedDisplayText.contains("取名字太麻烦了") }
+        let quoteSlot = projChat.slotsByID.values.first { $0.maskedDisplayText.contains("取名字太麻烦了") }
         #expect(quoteSlot != nil)
         if let quoteSlot {
-            #expect(projWithFast.questionContextDescription(for: quoteSlot).contains("引用/消息前缀"))
+            #expect(projChat.questionContextDescription(for: quoteSlot).contains("引用/消息前缀"))
         }
 
-        let sidebarSlot = projWithFast.slotsByID.values.first { $0.maskedDisplayText.contains("sb 超看 tg") }
+        let sidebarSlot = projChat.slotsByID.values.first { $0.maskedDisplayText.contains("sb 超看 tg") }
         #expect(sidebarSlot != nil)
         if let sidebarSlot {
-            #expect(projWithFast.questionContextDescription(for: sidebarSlot).contains("会话列表标题"))
+            #expect(projChat.questionContextDescription(for: sidebarSlot).contains("会话列表标题"))
         }
 
         // 5. DecisionVerifier 对 3 次「王健」均返回独立建议，不被 seenIDs 合并吞掉。
@@ -545,7 +592,7 @@ struct SpatialGraphRedactionTests {
         )
         let verified = DecisionVerifier.verify(
             envelope: envelope,
-            projection: projWithFast,
+            projection: projChat,
             graph: graph,
             ruleResult: ruleResult,
             ocrLines: lines,
