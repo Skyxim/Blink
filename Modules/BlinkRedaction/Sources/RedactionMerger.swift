@@ -248,6 +248,7 @@ public enum RedactionMerger {
 
                 let id = stableTextID(
                     category: primary.category,
+                    lineIndex: lineIndex,
                     lineText: primary.lineText,
                     range: unionRange
                 )
@@ -358,14 +359,19 @@ public enum RedactionMerger {
         return clipped.isNull ? PixelRect(.zero) : PixelRect(clipped)
     }
 
-    /// 由 `(类别, 行文本, UTF-16 字符范围)` 派生 SHA-256 截断稳定 ID，保证重跑不丢手动开关状态。
+    /// 由 `(类别, 可选行号, 行文本, UTF-16 字符范围)` 派生 SHA-256 截断稳定 ID，
+    /// 保证同图多行出现相同文本（如聊天中同一发言人多次发言）拥有独立 ID 且重跑不丢手动开关状态。
     public static func stableTextID(
         category: SensitiveCategory,
+        lineIndex: Int? = nil,
         lineText: String,
         range: Range<String.Index>
     ) -> SuggestionID {
         let startUTF16 = lineText.utf16.distance(from: lineText.startIndex, to: range.lowerBound)
         let endUTF16 = lineText.utf16.distance(from: lineText.startIndex, to: range.upperBound)
+        if let lineIndex {
+            return stableID(prefix: "txt", payload: "\(category.rawValue)|L\(lineIndex)|\(lineText)|\(startUTF16):\(endUTF16)")
+        }
         return stableID(prefix: "txt", payload: "\(category.rawValue)|\(lineText)|\(startUTF16):\(endUTF16)")
     }
 

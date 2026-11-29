@@ -365,9 +365,13 @@ public final class OverlayView: NSView {
             } else {
                 magnifierView.selectionPixelSize = nil
             }
-            magnifierView.shortcutHint = (axDepthHint != nil)
-                ? "C 复制 · ⇧ 扩大父级"
-                : "C 复制 · ⇧ 切换格式"
+            if axDepthHint != nil {
+                magnifierView.shortcutHint = "⏎ 截图 · ⇧ 扩大父级"
+            } else if snapViewRect != nil {
+                magnifierView.shortcutHint = "⏎ 截图 · C 取色"
+            } else {
+                magnifierView.shortcutHint = "C 取色 · ⇧ 切换格式"
+            }
             magnifierView.frame = PixelMagnifierView.preferredFrame(
                 forCursor: cursorViewPoint,
                 in: bounds

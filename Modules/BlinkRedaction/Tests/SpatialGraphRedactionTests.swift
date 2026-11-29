@@ -444,4 +444,116 @@ struct SpatialGraphRedactionTests {
         #expect(ruleResult.tierAMatches.contains(where: { $0.category == .credential }))
         #expect(elapsed < .seconds(2))
     }
+
+    // MARK: - 场景 21：聊天界面多轮同发言人 + 引用回复昵称 + 左侧会话列表语境回归
+
+    @Test("场景 21：聊天截图中重复发言人全保留、发言人与气泡同区块关联、且 Decisions API 具备位置语境提示")
+    func chatConversationRepeatedSendersAndContextHints() {
+        let lines = [
+            // 左侧会话列表行（标题 + 右侧时间）
+            OCRLine(index: 0, text: "sb 超看 tg, sb ...", bounds: PixelRect(x: 150, y: 340, width: 170, height: 22)),
+            OCRLine(index: 1, text: "09:28", bounds: PixelRect(x: 332, y: 342, width: 42, height: 16)),
+
+            // 聊天区第 1 条消息（小字号发言人 + 右偏内边距的气泡正文）
+            OCRLine(index: 10, text: "王健", bounds: PixelRect(x: 481, y: 338, width: 30, height: 14)),
+            OCRLine(index: 11, text: "行检+货检的远程给下", bounds: PixelRect(x: 494, y: 374, width: 180, height: 22)),
+
+            // 聊天区第 2 条消息（同一发言人再次发言）
+            OCRLine(index: 12, text: "王健", bounds: PixelRect(x: 481, y: 440, width: 30, height: 14)),
+            OCRLine(index: 13, text: "@张三", bounds: PixelRect(x: 494, y: 476, width: 64, height: 22)),
+
+            // 右侧引用回复前缀（昵称：聊天记录）
+            OCRLine(index: 14, text: "取名字太麻烦了：［聊天记录］c的聊天记录", bounds: PixelRect(x: 900, y: 600, width: 290, height: 16)),
+
+            // 聊天区第 3 条消息（同一发言人第三次发言）
+            OCRLine(index: 15, text: "王健", bounds: PixelRect(x: 481, y: 660, width: 30, height: 14)),
+            OCRLine(index: 16, text: "访问不了了 行检+货检", bounds: PixelRect(x: 494, y: 696, width: 190, height: 22)),
+
+            // 聊天区第 4 条消息（另一位发言人）
+            OCRLine(index: 17, text: "李明", bounds: PixelRect(x: 477, y: 900, width: 30, height: 14)),
+            OCRLine(index: 18, text: "行检私发你了，建议先内网跳转访问", bounds: PixelRect(x: 491, y: 936, width: 280, height: 22)),
+        ]
+
+        let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: fullSize, cropRect: clipRect)
+        let ruleResult = RuleProjection.analyze(graph: graph, ocrLines: lines, config: .default)
+
+        // 1. 快速通道合并后，3 次「王健」+ 1 次「李明」必须全部产出独立启用建议（不得因缺少行号发生 ID 碰撞而吞掉 2 次王健）。
+        let mergedFast = RedactionMerger.mergeFastChannel(
+            visualDetections: [],
+            ruleMatches: ruleResult.fastRuleMatches,
+            ocrLines: lines,
+            clipRect: clipRect
+        )
+        let fastEnabledPerson = mergedFast.filter { $0.category == .personName && $0.isEnabled }
+        #expect(fastEnabledPerson.count >= 4)
+        #expect(Set(fastEnabledPerson.map(\.id)).count == fastEnabledPerson.count)
+
+        // 2. 发言人名称与紧邻消息气泡必须归属同一空间区块（不再割裂为孤立单行块）。
+        func nodeID(forLine lineIndex: Int) -> GraphNodeID? {
+            graph.nodes.values.first(where: { $0.textFragment?.lineIndex == lineIndex })?.id
+        }
+        for (senderLine, bubbleLine) in [(10, 11), (15, 16), (17, 18)] {
+            let sID = nodeID(forLine: senderLine)
+            let bID = nodeID(forLine: bubbleLine)
+            #expect(sID != nil && bID != nil)
+            if let sID, let bID {
+                #expect(graph.clusterByNodeID[sID] == graph.clusterByNodeID[bID])
+            }
+        }
+
+        // 3. `activeFastSuggestionIDs` 为空（模拟跳过快速通道且无缓存）时绝不标 `*`，有实际启用建议时才标 `*`。
+        let projNoFast = AIProjection.build(
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            visualDetections: [],
+            activeFastSuggestionIDs: []
+        )
+        #expect(projNoFast.slotsByID.values.allSatisfy { !$0.isPreSelectedTierB })
+
+        let activeFastIDs = Set(mergedFast.filter(\.isEnabled).map(\.id))
+        let projWithFast = AIProjection.build(
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            visualDetections: [],
+            activeFastSuggestionIDs: activeFastIDs
+        )
+
+        // 4. Decisions API 的单槽位问题上下文必须清晰描述聊天发言人、会话列表标题与引用回复前缀。
+        let wangSlots = projWithFast.slotsByID.values.filter { $0.maskedDisplayText == "王健" }
+        #expect(wangSlots.count == 3)
+        #expect(wangSlots.allSatisfy { $0.isPreSelectedTierB })
+        #expect(wangSlots.contains(where: { projWithFast.questionContextDescription(for: $0).contains("正上方") }))
+
+        let quoteSlot = projWithFast.slotsByID.values.first { $0.maskedDisplayText.contains("取名字太麻烦了") }
+        #expect(quoteSlot != nil)
+        if let quoteSlot {
+            #expect(projWithFast.questionContextDescription(for: quoteSlot).contains("引用/消息前缀"))
+        }
+
+        let sidebarSlot = projWithFast.slotsByID.values.first { $0.maskedDisplayText.contains("sb 超看 tg") }
+        #expect(sidebarSlot != nil)
+        if let sidebarSlot {
+            #expect(projWithFast.questionContextDescription(for: sidebarSlot).contains("会话列表标题"))
+        }
+
+        // 5. DecisionVerifier 对 3 次「王健」均返回独立建议，不被 seenIDs 合并吞掉。
+        let envelope = ParsedDecisionEnvelope(
+            slotHits: wangSlots.map { .init(slotID: $0.slotID, category: .personName, confidence: 0.95) },
+            parsedLayer: 1
+        )
+        let verified = DecisionVerifier.verify(
+            envelope: envelope,
+            projection: projWithFast,
+            graph: graph,
+            ruleResult: ruleResult,
+            ocrLines: lines,
+            engineID: .openAIDecisions,
+            config: .default,
+            clipRect: clipRect
+        )
+        #expect(verified.suggestions.count == 3)
+        #expect(Set(verified.suggestions.map(\.id)).count == 3)
+    }
 }

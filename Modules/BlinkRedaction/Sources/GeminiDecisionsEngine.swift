@@ -183,7 +183,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         let apiKey = loadAPIKeySafely()
         let promptText: String
         if let projection, !projection.slotsByID.isEmpty {
-            promptText = AIProjection.formatUserPrompt(
+            promptText = AIProjection.formatDecisionsPrompt(
                 prompt: input.prompt,
                 chunkText: projection.renderedText,
                 allowsExplicitKeepOverride: input.allowsExplicitKeepOverride

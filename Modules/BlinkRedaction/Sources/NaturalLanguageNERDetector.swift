@@ -159,15 +159,26 @@ public struct NaturalLanguageNERDetector: Sendable {
         text: String,
         range: Range<String.Index>
     ) {
-        if let dominant = tagger.dominantLanguage,
-           NLTagger.availableTagSchemes(for: .word, language: dominant).contains(.nameType)
-        {
-            return
-        }
         let containsCJK = text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)
                 || (0x3400 ... 0x4DBF).contains(scalar.value)
                 || (0xF900 ... 0xFAFF).contains(scalar.value)
+        }
+        let containsKanaOrHangul = text.unicodeScalars.contains { scalar in
+            (0x3040 ... 0x30FF).contains(scalar.value)
+                || (0xAC00 ... 0xD7AF).contains(scalar.value)
+        }
+        let dominant = tagger.dominantLanguage
+        if containsCJK, !containsKanaOrHangul {
+            if dominant != .simplifiedChinese {
+                tagger.setLanguage(.simplifiedChinese, range: range)
+            }
+            return
+        }
+        if let dominant,
+           NLTagger.availableTagSchemes(for: .word, language: dominant).contains(.nameType)
+        {
+            return
         }
         tagger.setLanguage(containsCJK ? .simplifiedChinese : .english, range: range)
     }

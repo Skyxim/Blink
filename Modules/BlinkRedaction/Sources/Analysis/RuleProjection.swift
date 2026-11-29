@@ -913,7 +913,12 @@ public enum RuleProjection {
         map: inout [GraphNodeID: Set<SuggestionID>]
     ) {
         if match.spans.count == 1, let span = match.spans.first, let line = linesByIndex[span.lineIndex] {
-            let id = RedactionMerger.stableTextID(category: match.category, lineText: line.text, range: span.range)
+            let id = RedactionMerger.stableTextID(
+                category: match.category,
+                lineIndex: span.lineIndex,
+                lineText: line.text,
+                range: span.range
+            )
             map[headID, default: []].insert(id)
         }
     }
@@ -923,15 +928,27 @@ public enum RuleProjection {
         text: String,
         range: Range<String.Index>
     ) {
-        if let dominant = tagger.dominantLanguage,
-           NLTagger.availableTagSchemes(for: .word, language: dominant).contains(.nameType)
-        {
-            return
-        }
         let containsCJK = text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)
                 || (0x3400 ... 0x4DBF).contains(scalar.value)
                 || (0xF900 ... 0xFAFF).contains(scalar.value)
+        }
+        let containsKanaOrHangul = text.unicodeScalars.contains { scalar in
+            (0x3040 ... 0x30FF).contains(scalar.value)
+                || (0xAC00 ... 0xD7AF).contains(scalar.value)
+        }
+        let dominant = tagger.dominantLanguage
+        // 纯汉字短词（如 2 字中文姓名）易被 NLTagger 误判为不支持 `.nameType` 的繁体中文或日语，显式指定简体中文避免漏检。
+        if containsCJK, !containsKanaOrHangul {
+            if dominant != .simplifiedChinese {
+                tagger.setLanguage(.simplifiedChinese, range: range)
+            }
+            return
+        }
+        if let dominant,
+           NLTagger.availableTagSchemes(for: .word, language: dominant).contains(.nameType)
+        {
+            return
         }
         tagger.setLanguage(containsCJK ? .simplifiedChinese : .english, range: range)
     }

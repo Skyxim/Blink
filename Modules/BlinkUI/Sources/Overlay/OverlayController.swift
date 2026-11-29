@@ -350,6 +350,18 @@ public final class OverlayController {
         return hoveredWindow?.frame
     }
 
+    /// 解析当前吸附的窗口 / AX 元素在视图坐标系中的矩形；未吸附任何目标时回退为整屏边界。
+    private func resolvedSnapViewRect(in panel: OverlayPanel) -> CGRect {
+        let bounds = panel.overlayView.bounds
+        if let globalSnap = currentSnapGlobalRect(for: panel) {
+            let converted = panel.overlayView.viewRect(from: globalSnap)
+            if converted.width >= 4 && converted.height >= 4 {
+                return converted
+            }
+        }
+        return bounds
+    }
+
     private func refreshSelectingVisuals(in panel: OverlayPanel, cursorViewPoint: CGPoint?) {
         let snapViewRect: CGRect?
         if let globalSnap = currentSnapGlobalRect(for: panel) {
@@ -484,12 +496,7 @@ public final class OverlayController {
             let confirmedViewRect: CGRect
             if dist < 4 {
                 // 单击确认当前吸附的窗口/AX 元素；若未吸附任何窗口则全屏定格选区。
-                if let globalSnap = currentSnapGlobalRect(for: panel) {
-                    let converted = panel.overlayView.viewRect(from: globalSnap)
-                    confirmedViewRect = (converted.width >= 4 && converted.height >= 4) ? converted : bounds
-                } else {
-                    confirmedViewRect = bounds
-                }
+                confirmedViewRect = resolvedSnapViewRect(in: panel)
             } else {
                 confirmedViewRect = CGRect(
                     x: min(startViewPoint.x, clampedPoint.x),
@@ -768,28 +775,43 @@ public final class OverlayController {
             return true
         }
 
-        // Return / Enter：确认复制并退出
-        if event.keyCode == 0x24 || event.keyCode == 0x4C {
-            if phase != .selecting {
-                performCopyAndFinish()
+        // Return / Enter：确认复制并退出（选区前悬停自动吸附窗口/元素时直接截图复制并退出）
+        if event.keyCode == 0x24 || event.keyCode == 0x4C,
+           flags.subtracting([.numericPad, .function]).isEmpty
+        {
+            if phase == .selecting {
+                guard dragOperation == nil else { return true }
+                performDirectSnapCopyAndFinish(in: panel)
                 return true
             }
+            performCopyAndFinish()
+            return true
         }
 
-        // ⌘C：复制扁平图并退出
+        // ⌘C：复制扁平图并退出（选区前同样支持直接复制当前自动吸附目标）
         if flags == .command, event.keyCode == 0x08 {
-            if phase != .selecting {
-                performCopyAndFinish()
+            if phase == .selecting {
+                guard dragOperation == nil else { return true }
+                performDirectSnapCopyAndFinish(in: panel)
                 return true
             }
+            performCopyAndFinish()
+            return true
         }
 
-        // ⌘S：保存截图
-        if flags == .command, event.keyCode == 0x01 {
-            if phase != .selecting {
-                performSave(quickSave: false)
+        // ⌘S / ⌥⌘S：保存截图（选区前先锁定当前自动吸附目标再触发保存）
+        if (flags == .command || flags == [.command, .option]), event.keyCode == 0x01 {
+            let quickSave = flags.contains(.option)
+            if phase == .selecting {
+                guard dragOperation == nil else { return true }
+                let targetPanel = activePanel() ?? panel
+                axQueryTask?.cancel()
+                confirmInitialSelection(resolvedSnapViewRect(in: targetPanel), in: targetPanel)
+                performSave(quickSave: quickSave)
                 return true
             }
+            performSave(quickSave: quickSave)
+            return true
         }
 
         // ⌘Z / ⇧⌘Z：撤销与重做
@@ -1349,14 +1371,29 @@ public final class OverlayController {
 
     // MARK: - 导出与转场动作
 
+    /// 选区前按下回车或 ⌘C 时，直接对当前自动吸附的窗口/AX 元素（或当前屏幕）执行截图复制并退出。
+    private func performDirectSnapCopyAndFinish(in panel: OverlayPanel) {
+        let targetPanel = activePanel() ?? panel
+        axQueryTask?.cancel()
+        let viewRect = resolvedSnapViewRect(in: targetPanel)
+        let pixelRect = targetPanel.overlayView.pixelRect(from: viewRect)
+        guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
+
+        let snapDocument = CaptureDocument(frame: targetPanel.overlayView.frameData, cropRect: pixelRect)
+        copyAndFinish(document: snapDocument)
+    }
+
     private func performCopyAndFinish() {
         guard let document else { return }
         canvasView?.commitPendingTextEdit()
+        copyAndFinish(document: document)
+    }
+
+    private func copyAndFinish(document targetDocument: CaptureDocument) {
         do {
-            try exporter.copyToPasteboard(document: document)
-            let finishedDoc = document
+            try exporter.copyToPasteboard(document: targetDocument)
             dismiss()
-            onCopyCompleted?(finishedDoc)
+            onCopyCompleted?(targetDocument)
         } catch {
             BlinkLog.ui.error("failed to copy screenshot to pasteboard: \(error.localizedDescription)")
             toolbarPanel.showStatus(

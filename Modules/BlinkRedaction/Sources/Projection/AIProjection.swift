@@ -41,6 +41,8 @@ public struct AIProjectedSlot: Sendable, Hashable, Identifiable {
     public let maskedDisplayText: String
     /// 该槽位涉及的原始 OCR 行号集合。
     public let lineIndices: [Int]
+    /// 空间邻接语境提示（供 Decisions API 逐题判别时识别发言人昵称、会话标题、引用回复前缀等位置角色）。
+    public let neighborContextHint: String?
 
     public init(
         slotID: Int,
@@ -56,7 +58,8 @@ public struct AIProjectedSlot: Sendable, Hashable, Identifiable {
         tableColumnHandle: String?,
         isPreSelectedTierB: Bool,
         maskedDisplayText: String,
-        lineIndices: [Int]
+        lineIndices: [Int],
+        neighborContextHint: String? = nil
     ) {
         self.slotID = slotID
         self.headNodeID = headNodeID
@@ -72,6 +75,7 @@ public struct AIProjectedSlot: Sendable, Hashable, Identifiable {
         self.isPreSelectedTierB = isPreSelectedTierB
         self.maskedDisplayText = maskedDisplayText
         self.lineIndices = lineIndices
+        self.neighborContextHint = neighborContextHint
     }
 
     public var isVisual: Bool {
@@ -158,6 +162,7 @@ public struct AIProjection: Sendable {
     - 若某编号是一段较长正文且仅其中局部敏感，写入 spans：[{"id":编号,"text":"原文片段","type":类别}]
     - 表格整列数据都敏感时可写 columns：["c3"]（表头永不打码）。
     - 国家、省、州、城市等宏观地名单独出现时不打码；知名公开品牌/软件名默认不打码；仅含街道门牌的完整住址算 address。
+    - 聊天软件截图中：左侧会话列表的联系人/群名（通常在时间左侧）、消息气泡上方的发言人姓名/昵称、@提及，以及引用回复或消息预览前缀（如「昵称：内容」）均属于 person_name 或 organization；无论昵称是否像常规真名（如网名、代号、英文/拼音/短语昵称），只要处于发言人或联系人位置就必须打码。
     - IP 地址默认仅对公网 IP 打码；内网/私网 IP（如 192.168.x.x、10.x.x.x、172.16-31.x.x）、回环（127.0.0.1）与公共 DNS 除非用户明确要求否则不打码。
     - 仅当需要取消 [#n*] 误报，或用户明确要求保留某项时，将编号写入 keep。
 
@@ -169,6 +174,14 @@ public struct AIProjection: Sendable {
     - [#4] 韩梅梅：[#5] 周五去上海，快递寄到徐汇区漕溪北路 88 号 1203 室
     示例输出：
     {"person_name":[1,4],"spans":[{"id":5,"text":"徐汇区漕溪北路 88 号 1203 室","type":"address"}],"keep":[3]}
+    """
+
+    /// 面向 Decisions API（无单独 system 指令通道）的精简判别指引。
+    public static let decisionsGuidance: String = """
+    判别规则：
+    - [#n] 或 [#n*] 为可打码槽位（* 仅表示本机已预选，若确实敏感仍应选对应敏感类别，切勿误选 keep）。
+    - 聊天截图中：左侧会话列表联系人/群名（位于时间左侧）、消息气泡上方的发言人姓名/昵称、@提及、以及引用回复前缀（如「昵称：消息」）均属于 personName 或 organization，无论昵称是否像常规真名都应打码。
+    - 孤立国家/省/城市、知名公开品牌/软件名、时间戳、界面按钮与默认关闭的内网 IP（192.168.x.x / 10.x.x.x / 127.0.0.1）保持 keep。
     """
 
     /// 构造送入 AI 模型的用户消息。
@@ -186,6 +199,27 @@ public struct AIProjection: Sendable {
         }
         if allowsExplicitKeepOverride {
             parts.append("提示：用户包含保留要求，可将明确豁免的编号写入 keep。")
+        }
+        parts.append("截图内容：\n\(chunkText)")
+        return parts.joined(separator: "\n")
+    }
+
+    /// 构造送入 OpenAI / Gemini Decisions API 的上下文消息（内联精简判别指引）。
+    public static func formatDecisionsPrompt(
+        prompt: ResolvedPrompt,
+        chunkText: String,
+        allowsExplicitKeepOverride: Bool
+    ) -> String {
+        var parts: [String] = []
+        parts.append(decisionsGuidance)
+        parts.append("打码要求：\(prompt.presetBody)")
+        if let directive = prompt.customDirective, !directive.isEmpty {
+            parts.append("额外要求：\(directive)")
+        } else {
+            parts.append("额外要求：无")
+        }
+        if allowsExplicitKeepOverride {
+            parts.append("提示：用户包含保留要求，明确豁免项可选择 keep。")
         }
         parts.append("截图内容：\n\(chunkText)")
         return parts.joined(separator: "\n")
@@ -290,6 +324,9 @@ public struct AIProjection: Sendable {
         if let label = slot.governingLabelText, !label.isEmpty {
             return "字段『\(label)』的值『\(slot.maskedDisplayText)』"
         }
+        if let hint = slot.neighborContextHint, !hint.isEmpty {
+            return hint
+        }
         return "文本内容『\(slot.maskedDisplayText)』"
     }
 
@@ -300,7 +337,8 @@ public struct AIProjection: Sendable {
         ruleResult: RuleProjectionResult,
         ocrLines: [OCRLine],
         visualDetections: [VisualDetection],
-        density: AIProjectionDensity = .compact
+        density: AIProjectionDensity = .compact,
+        activeFastSuggestionIDs: Set<SuggestionID>? = nil
     ) -> AIProjection {
         let linesByIndex = Dictionary(uniqueKeysWithValues: ocrLines.map { ($0.index, $0) })
 
@@ -383,6 +421,23 @@ public struct AIProjection: Sendable {
                 let slotID = nextSlotID
                 nextSlotID += 1
 
+                let isPreSelectedTierB: Bool = {
+                    guard ruleResult.tierBPreSelectedHeadIDs.contains(headNodeID) else { return false }
+                    guard let activeFastSuggestionIDs else { return true }
+                    guard let mappedIDs = ruleResult.tierBSuggestionIDsByHeadID[headNodeID], !mappedIDs.isEmpty else {
+                        return false
+                    }
+                    return !mappedIDs.isDisjoint(with: activeFastSuggestionIDs)
+                }()
+                let neighborHint = (colHandleByHeadID[headNodeID] == nil && (annotation?.governingLabelText?.isEmpty ?? true))
+                    ? buildNeighborContextHint(
+                        headNodeID: headNodeID,
+                        maskedDisplayText: maskedText,
+                        graph: graph,
+                        ruleResult: ruleResult
+                    )
+                    : nil
+
                 let slot = AIProjectedSlot(
                     slotID: slotID,
                     headNodeID: headNodeID,
@@ -395,9 +450,10 @@ public struct AIProjection: Sendable {
                     governingLabelText: annotation?.governingLabelText,
                     governingLabelPolicy: annotation?.governingLabelPolicy ?? .unknown,
                     tableColumnHandle: colHandleByHeadID[headNodeID],
-                    isPreSelectedTierB: ruleResult.tierBPreSelectedHeadIDs.contains(headNodeID),
+                    isPreSelectedTierB: isPreSelectedTierB,
                     maskedDisplayText: maskedText,
-                    lineIndices: lineIndices
+                    lineIndices: lineIndices,
+                    neighborContextHint: neighborHint
                 )
                 slotsByID[slotID] = slot
                 slotIDByHeadNodeID[headNodeID] = slotID
@@ -754,6 +810,72 @@ public struct AIProjection: Sendable {
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return s.isEmpty ? raw : s
+    }
+
+    /// 基于纯空间邻接边为无显式表单标签的文本槽位补充位置语境（例如气泡上方发言人、时间左侧会话名、引用回复前缀）。
+    private static func buildNeighborContextHint(
+        headNodeID: GraphNodeID,
+        maskedDisplayText: String,
+        graph: ScreenTextGraph,
+        ruleResult: RuleProjectionResult
+    ) -> String? {
+        let trimmed = maskedDisplayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        func snippet(of nodeID: GraphNodeID) -> String? {
+            let resolvedHead = ruleResult.annotationsByNodeID[nodeID]?.stitchedHeadID ?? nodeID
+            let raw = (ruleResult.stitchedSpansByHeadID[resolvedHead]?.logicalText ?? graph.nodes[nodeID]?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return nil }
+            if raw.count <= 24 { return raw }
+            return String(raw.prefix(24)) + "…"
+        }
+
+        // 1. 同行冒号切分或紧邻右侧（如引用回复「昵称：消息」或会话列表「群名 09:28」）。
+        if let rightEdge = graph.tightestEdge(from: headNodeID, direction: .inlineRight)
+            ?? graph.tightestEdge(from: headNodeID, direction: .right),
+           !rightEdge.features.crossesBarrier,
+           let rightText = snippet(of: rightEdge.to)
+        {
+            if trimmed.hasSuffix(":") || trimmed.hasSuffix("：") {
+                return "引用/消息前缀『\(trimmed)』，右侧紧邻『\(rightText)』"
+            }
+            if looksLikeChatTimestamp(rightText) {
+                return "会话列表标题『\(trimmed)』，右侧时间『\(rightText)』"
+            }
+        }
+
+        // 2. 正下方紧邻更大/更亮的消息正文（典型聊天发言人昵称在气泡上方）。
+        if let downEdge = graph.tightestEdge(from: headNodeID, direction: .down),
+           !downEdge.features.crossesBarrier,
+           downEdge.weight >= 0.35,
+           let downText = snippet(of: downEdge.to),
+           let uNode = graph.nodes[headNodeID],
+           let vNode = graph.nodes[downEdge.to],
+           downEdge.features.mutedToPrimaryContrast || vNode.lineHeight >= uNode.lineHeight * 1.18
+        {
+            return "位于消息『\(downText)』正上方的名称/文本『\(trimmed)』"
+        }
+
+        // 3. 左侧紧邻头像/人脸视觉锚点。
+        if let leftEdge = graph.tightestEdge(from: headNodeID, direction: .left),
+           !leftEdge.features.crossesBarrier,
+           graph.nodes[leftEdge.to]?.isVisual == true
+        {
+            return "紧邻头像右侧的文本『\(trimmed)』"
+        }
+
+        return nil
+    }
+
+    private static func looksLikeChatTimestamp(_ text: String) -> Bool {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.count <= 16 else { return false }
+        if s.range(of: #"^\d{1,2}:\d{2}$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let prefixes = ["昨天", "前天", "今天", "星期", "周", "上午", "下午", "凌晨", "Yesterday", "Today"]
+        return prefixes.contains(where: { s.hasPrefix($0) })
     }
 
     private func extractSlotIDs(from text: String) -> [Int] {

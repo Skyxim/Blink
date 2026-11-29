@@ -454,7 +454,12 @@ public enum DecisionVerifier {
 
         let stableID: SuggestionID
         if cleanMatch.spans.count == 1, let only = cleanMatch.spans.first, let line = linesByIndex[only.lineIndex] {
-            stableID = RedactionMerger.stableTextID(category: category, lineText: line.text, range: only.range)
+            stableID = RedactionMerger.stableTextID(
+                category: category,
+                lineIndex: only.lineIndex,
+                lineText: line.text,
+                range: only.range
+            )
         } else {
             let sig = cleanMatch.spans.map { span -> String in
                 guard let line = linesByIndex[span.lineIndex] else { return "\(span.lineIndex)" }

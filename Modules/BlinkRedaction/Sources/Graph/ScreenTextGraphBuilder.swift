@@ -307,14 +307,15 @@ public enum ScreenTextGraphBuilder {
             }
         }
 
-        // B. 上下方向（要求 X 有重叠，或左缘对齐差 ≤ 1.1 行高，且不处于同一视觉行）。
+        // B. 上下方向（要求 X 有重叠，或左缘对齐差 ≤ 1.15 平均行高，且不处于同一视觉行）。
+        let verticalRefH = max(8, (u.lineHeight + v.lineHeight) * 0.5)
         let leftDelta = abs(uRect.minX - vRect.minX)
         let centerDelta = abs(uRect.midX - vRect.midX)
         let alignedVertically = xOverlapRatio >= 0.25
-            || leftDelta <= refH * 1.1
-            || centerDelta <= refH * 1.1
+            || leftDelta <= verticalRefH * 1.15
+            || centerDelta <= verticalRefH * 1.15
         if !sameRow, alignedVertically {
-            if vRect.minY >= uRect.maxY - refH * 0.25 {
+            if vRect.minY >= uRect.maxY - verticalRefH * 0.25 {
                 let gap = max(0, vRect.minY - uRect.maxY)
                 let edge = makeVerticalEdge(
                     from: u,
@@ -324,13 +325,13 @@ public enum ScreenTextGraphBuilder {
                     xOverlapRatio: xOverlapRatio,
                     leftDelta: leftDelta,
                     centerDelta: centerDelta,
-                    refH: refH,
+                    refH: verticalRefH,
                     sampler: sampler
                 )
                 if bestDown == nil || isCloserOrTighter(edge, newGap: gap, than: bestDown!) {
                     bestDown = (v, edge)
                 }
-            } else if uRect.minY >= vRect.maxY - refH * 0.25 {
+            } else if uRect.minY >= vRect.maxY - verticalRefH * 0.25 {
                 let gap = max(0, uRect.minY - vRect.maxY)
                 let edge = makeVerticalEdge(
                     from: u,
@@ -340,7 +341,7 @@ public enum ScreenTextGraphBuilder {
                     xOverlapRatio: xOverlapRatio,
                     leftDelta: leftDelta,
                     centerDelta: centerDelta,
-                    refH: refH,
+                    refH: verticalRefH,
                     sampler: sampler
                 )
                 if bestUp == nil || isCloserOrTighter(edge, newGap: gap, than: bestUp!) {
@@ -430,6 +431,11 @@ public enum ScreenTextGraphBuilder {
 
         let sameTypo = isSameTypography(u, v)
         let mutedToPrimary = (direction == .down) && isMutedToPrimary(u, v)
+        let smallerAboveLarger = (direction == .down)
+            && !u.isVisual
+            && !v.isVisual
+            && v.lineHeight >= u.lineHeight * 1.22
+        let isHeaderAboveBody = mutedToPrimary || smallerAboveLarger
         let endsDelim = (direction == .down) && (u.textFragment?.endsWithDelimiter == true)
 
         let diffBucket = u.typography.isSampled && v.typography.isSampled
@@ -437,9 +443,14 @@ public enum ScreenTextGraphBuilder {
             && abs(u.typography.backgroundLuminance - v.typography.backgroundLuminance) >= 0.08
         let hasSep = sampler?.hasSeparatorLine(between: u.bounds, and: v.bounds, horizontalAxis: false) ?? false
         let wideGap = gapRatio >= 2.2
-        let crossesBarrier = diffBucket || hasSep || wideGap
+        // 聊天发言人昵称在气泡上方或浅灰标签在输入框上方时，气泡/输入框底色与画布不同属正常排版，不视为硬屏障。
+        let ignoreBubbleBgContrast = isHeaderAboveBody
+            && !hasSep
+            && gapRatio <= 1.55
+            && (leftAlignScore >= 0.40 || xOverlapRatio >= 0.35)
+        let crossesBarrier = (diffBucket && !ignoreBubbleBgContrast) || hasSep || wideGap
 
-        // 垂直紧密度：小行距 + 强左对齐给出高紧密度，用于自然串联跨行续接与上下堆叠表单。
+        // 垂直紧密度：小行距 + 强左对齐给出高紧密度，用于自然串联跨行续接、聊天发言人+气泡与上下堆叠表单。
         var weight: Float = exp(-gapRatio / 1.45) * (0.45 + 0.55 * alignment)
         if direction == .down, u.textFragment?.shouldWrapToNextLine == true, gapRatio <= 0.85 {
             weight = min(0.95, weight + 0.18)
@@ -448,6 +459,9 @@ public enum ScreenTextGraphBuilder {
         } else if mutedToPrimary, gapRatio <= 1.0, leftAlignScore >= 0.65 {
             // 浅灰标签在正上方、深色值在正下方（经典上下堆叠表单排版）。
             weight = min(0.92, weight + 0.18)
+        } else if isHeaderAboveBody, gapRatio <= 1.55, (leftAlignScore >= 0.40 || xOverlapRatio >= 0.35) {
+            // 小字号/弱对比发言人昵称紧贴下方消息气泡（气泡存在内边距导致左缘略微偏移）。
+            weight = min(0.88, max(weight, 0.48) + 0.16)
         } else if endsDelim, gapRatio <= 1.0 {
             weight = min(0.90, weight + 0.16)
         }

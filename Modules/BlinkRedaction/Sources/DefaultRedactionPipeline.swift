@@ -422,6 +422,8 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         )
 
         // 基于纯空间关系图构建双密度关系还原文本投影（云端 compact 档 + 端侧小模型 rich 档）。
+        // 仅当快速通道实际产出且启用了对应建议 ID 时才标记 `[#n*]`，避免跳过快速通道时 AI 误以为已预选而漏打。
+        let activeFastIDs = Set(fastSuggestionsByID.values.filter(\.isEnabled).map(\.id))
         let compactAIProjection: AIProjection?
         let richAIProjection: AIProjection?
         if let textGraph, let ruleProjection {
@@ -430,14 +432,16 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                 ruleResult: ruleProjection,
                 ocrLines: ocrLines,
                 visualDetections: visualDetections,
-                density: .compact
+                density: .compact,
+                activeFastSuggestionIDs: activeFastIDs
             )
             richAIProjection = AIProjection.build(
                 graph: textGraph,
                 ruleResult: ruleProjection,
                 ocrLines: ocrLines,
                 visualDetections: visualDetections,
-                density: .rich
+                density: .rich,
+                activeFastSuggestionIDs: activeFastIDs
             )
         } else {
             compactAIProjection = nil

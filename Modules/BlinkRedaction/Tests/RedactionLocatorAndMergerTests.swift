@@ -157,6 +157,16 @@ struct RedactionLocatorAndMergerTests {
         #expect(id1 == id2)
         #expect(id1 != differentID)
 
+        // 相同行文本出现在不同 OCR 行（例如聊天中同一发言人多次发言）必须派生独立稳定 ID，防止合并去重吞掉后续行。
+        let sender = "王健"
+        let senderRange = sender.startIndex ..< sender.endIndex
+        let line10ID = RedactionMerger.stableTextID(category: .personName, lineIndex: 10, lineText: sender, range: senderRange)
+        let line10Again = RedactionMerger.stableTextID(category: .personName, lineIndex: 10, lineText: sender, range: senderRange)
+        let line12ID = RedactionMerger.stableTextID(category: .personName, lineIndex: 12, lineText: sender, range: senderRange)
+        let line14ID = RedactionMerger.stableTextID(category: .personName, lineIndex: 14, lineText: sender, range: senderRange)
+        #expect(line10ID == line10Again)
+        #expect(Set([line10ID, line12ID, line14ID]).count == 3)
+
         let visID1 = RedactionMerger.stableVisualID(category: .face, region: PixelRect(x: 101, y: 201, width: 80, height: 80))
         let visID2 = RedactionMerger.stableVisualID(category: .face, region: PixelRect(x: 102, y: 202, width: 81, height: 79))
         #expect(visID1 == visID2)

@@ -72,10 +72,10 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
 
     /// 供 OpenAI `choices` 与 Gemini `criteria` 共享的标准分类选项清单。
     public static let choiceOptionSpecs: [DecisionChoiceOption] = [
-        DecisionChoiceOption(value: "keep", description: "非敏感或公共信息（如标签、公共品牌、国家/省/城市、默认关闭的内网 IP），保留原样不打码"),
-        DecisionChoiceOption(value: "personName", description: "个人真实姓名、联系人、收件人或聊天备注昵称"),
+        DecisionChoiceOption(value: "keep", description: "非敏感或公共信息（如界面标签、公共品牌/软件名、孤立国家/省/城市、时间戳、默认关闭的内网 IP），保留原样不打码"),
+        DecisionChoiceOption(value: "personName", description: "个人真实姓名、联系人、收件人或聊天发言人/网名昵称（含消息气泡上方名称、会话列表联系人、@提及与引用回复「昵称：消息」前缀，无论昵称是否像常规真名）"),
         DecisionChoiceOption(value: "financial", description: "银行卡号、银行账号、薪资、账户余额或敏感交易金额"),
-        DecisionChoiceOption(value: "organization", description: "非公开公司、单位、组织机构或私有群组名称"),
+        DecisionChoiceOption(value: "organization", description: "非公开公司、单位、组织机构或私有群聊/群组名称（含会话列表群名与顶部聊天标题）"),
         DecisionChoiceOption(value: "credential", description: "密码、API Key、访问令牌、私钥、验证码或其他安全凭证"),
         DecisionChoiceOption(value: "address", description: "包含街道门牌或房号的详细住址（不含孤立国家/省/城市）"),
         DecisionChoiceOption(value: "internalHost", description: "公网 IP 地址或不应公开的内部主机域名"),
@@ -262,7 +262,8 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
                 }
 
             case let .keep(confidence):
-                if (1.0 - confidence) < 0.25 {
+                // 仅在高置信（≥ 0.85）确认属于误报时才允许取消本机预选，避免不确定猜测误撤真实人名。
+                if (1.0 - confidence) <= 0.15 {
                     keepSlotIDs.append(slotID)
                 }
 
@@ -460,7 +461,7 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         let apiKey = loadAPIKeySafely()
         let promptText: String
         if let projection, !projection.slotsByID.isEmpty {
-            promptText = AIProjection.formatUserPrompt(
+            promptText = AIProjection.formatDecisionsPrompt(
                 prompt: input.prompt,
                 chunkText: projection.renderedText,
                 allowsExplicitKeepOverride: input.allowsExplicitKeepOverride

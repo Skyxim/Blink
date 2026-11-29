@@ -295,6 +295,7 @@ public enum NodeDecisionResolver {
             {
                 stableID = RedactionMerger.stableTextID(
                     category: category,
+                    lineIndex: lineIdx,
                     lineText: line.text,
                     range: range
                 )
