@@ -102,8 +102,20 @@ public struct OCRLine: Sendable, Hashable {
             return []
         }
 
-        let startOffset = text.distance(from: text.startIndex, to: range.lowerBound)
-        let endOffset = text.distance(from: text.startIndex, to: range.upperBound)
+        var lower = min(max(range.lowerBound, text.startIndex), text.endIndex)
+        var upper = min(max(range.upperBound, text.startIndex), text.endIndex)
+        while lower > text.startIndex, lower.samePosition(in: text) == nil {
+            lower = text.unicodeScalars.index(before: lower)
+        }
+        while upper < text.endIndex, upper.samePosition(in: text) == nil {
+            upper = text.unicodeScalars.index(after: upper)
+        }
+        guard lower < upper else {
+            return []
+        }
+
+        let startOffset = text.distance(from: text.startIndex, to: lower)
+        let endOffset = text.distance(from: text.startIndex, to: upper)
         guard endOffset > startOffset else {
             return []
         }

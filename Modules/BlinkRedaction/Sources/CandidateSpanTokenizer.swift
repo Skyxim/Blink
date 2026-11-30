@@ -310,23 +310,36 @@ public enum CandidateSpanTokenizer {
 
             // 对单个非空白非 ASCII 分段执行 NLTokenizer 切词：
             // 1. 显式指定中文语言跳过隐式语种识别开销；
-            // 2. 使用增量游标线性映射局部索引到原文全局索引，避免 O(M^2) distance 扫描。
+            // 2. 通过 UTF-8 字节偏移 O(1) 映射回原文并严格对齐到 Character 边界，
+            //    彻底避免国旗 Emoji（🇨🇳）或 NFD 组合字符被 NLTokenizer 切成重叠/非对齐子区间导致索引越界崩溃。
             var subRanges: [Range<String.Index>] = []
             if let tokenizer {
                 tokenizer.string = chunkStr
                 if containsCJK(chunkStr) {
                     tokenizer.setLanguage(.simplifiedChinese)
                 }
-                var prevLocal = chunkStr.startIndex
-                var prevGlobal = chunk.lowerBound
+                let chunkUTF8 = chunkStr.utf8
+                let textUTF8 = text.utf8
                 tokenizer.enumerateTokens(in: chunkStr.startIndex ..< chunkStr.endIndex) { subRange, _ in
-                    let startDelta = chunkStr.distance(from: prevLocal, to: subRange.lowerBound)
-                    let globalStart = text.index(prevGlobal, offsetBy: startDelta)
-                    let lenDelta = chunkStr.distance(from: subRange.lowerBound, to: subRange.upperBound)
-                    let globalEnd = text.index(globalStart, offsetBy: lenDelta)
-                    prevLocal = subRange.upperBound
-                    prevGlobal = globalEnd
-                    subRanges.append(globalStart ..< globalEnd)
+                    let startUTF8Offset = chunkUTF8.distance(from: chunkStr.startIndex, to: subRange.lowerBound)
+                    let endUTF8Offset = chunkUTF8.distance(from: chunkStr.startIndex, to: subRange.upperBound)
+                    guard startUTF8Offset >= 0,
+                          endUTF8Offset > startUTF8Offset,
+                          let rawStart = textUTF8.index(chunk.lowerBound, offsetBy: startUTF8Offset, limitedBy: chunk.upperBound),
+                          let rawEnd = textUTF8.index(chunk.lowerBound, offsetBy: endUTF8Offset, limitedBy: chunk.upperBound),
+                          let aligned = alignRangeToCharacters(rawStart ..< rawEnd, in: text, bounds: chunk)
+                    else {
+                        return true
+                    }
+
+                    // 保证输出子区间严格单调不重叠（NLTokenizer 对国旗 Emoji 等会吐出重叠的第二个区域指示符）。
+                    if let last = subRanges.last, aligned.lowerBound < last.upperBound {
+                        if aligned.upperBound > last.upperBound {
+                            subRanges[subRanges.count - 1] = last.lowerBound ..< aligned.upperBound
+                        }
+                        return true
+                    }
+                    subRanges.append(aligned)
                     return true
                 }
             }
@@ -339,7 +352,8 @@ public enum CandidateSpanTokenizer {
             var adjustedSubRanges: [Range<String.Index>] = []
             for r in subRanges {
                 var start = r.lowerBound
-                if start > chunk.lowerBound {
+                let lowerFloor = adjustedSubRanges.last?.upperBound ?? chunk.lowerBound
+                if start > lowerFloor {
                     let prev = text.index(before: start)
                     let prevChar = text[prev]
                     if prevChar == "¥" || prevChar == "￥" || prevChar == "$" || prevChar == "€" || prevChar == "£" {
@@ -348,6 +362,12 @@ public enum CandidateSpanTokenizer {
                 }
                 // 将紧跟小数点/百分号/连接符的数字或专名合并。
                 if let last = adjustedSubRanges.last {
+                    if start < last.upperBound {
+                        if r.upperBound > last.upperBound {
+                            adjustedSubRanges[adjustedSubRanges.count - 1] = last.lowerBound ..< r.upperBound
+                        }
+                        continue
+                    }
                     let between = text[last.upperBound ..< start]
                     let isConnector = between == "." || between == "-" || between == "_" || between == "@" || between == "/" || between == ","
                     if isConnector {
@@ -355,7 +375,9 @@ public enum CandidateSpanTokenizer {
                         continue
                     }
                 }
-                adjustedSubRanges.append(start ..< r.upperBound)
+                if start < r.upperBound {
+                    adjustedSubRanges.append(start ..< r.upperBound)
+                }
             }
 
             for r in adjustedSubRanges {
@@ -389,6 +411,15 @@ public enum CandidateSpanTokenizer {
             while nextIdx < rawTokens.count {
                 let next = rawTokens[nextIdx]
                 if next.isStop { break }
+
+                if next.range.lowerBound < mergedRange.upperBound {
+                    if next.range.upperBound > mergedRange.upperBound {
+                        mergedRange = mergedRange.lowerBound ..< next.range.upperBound
+                        lastToken = next
+                    }
+                    nextIdx += 1
+                    continue
+                }
 
                 let gap = text[mergedRange.upperBound ..< next.range.lowerBound]
                 let gapIsTight = gap.isEmpty || gap == " " || gap == "-" || gap == "·" || gap == "."
@@ -446,11 +477,9 @@ public enum CandidateSpanTokenizer {
                 continue
             }
             // 对 `KEY=VALUE` 形态，拆出右侧 VALUE 区间（若非空）保留为候选。
-            if let eqIdx = str.firstIndex(of: "="), eqIdx > str.startIndex {
-                let afterEq = str.index(after: eqIdx)
-                if afterEq < str.endIndex {
-                    let offset = str.distance(from: str.startIndex, to: afterEq)
-                    let valueStart = text.index(chunk.lowerBound, offsetBy: offset)
+            if let eqIdx = text[chunk].firstIndex(of: "="), eqIdx > chunk.lowerBound {
+                let valueStart = text.index(after: eqIdx)
+                if valueStart < chunk.upperBound {
                     let valueRange = valueStart ..< chunk.upperBound
                     if !String(text[valueRange]).trimmingCharacters(in: .whitespaces).isEmpty {
                         results.append(valueRange)
@@ -555,8 +584,11 @@ public enum CandidateSpanTokenizer {
         _ range: Range<String.Index>,
         in text: String
     ) -> Range<String.Index>? {
-        var lower = range.lowerBound
-        var upper = range.upperBound
+        guard let aligned = alignRangeToCharacters(range, in: text, bounds: text.startIndex ..< text.endIndex) else {
+            return nil
+        }
+        var lower = aligned.lowerBound
+        var upper = aligned.upperBound
         while lower < upper, isTrimCharacter(text[lower]) {
             lower = text.index(after: lower)
         }
@@ -569,6 +601,30 @@ public enum CandidateSpanTokenizer {
             }
         }
         return lower < upper ? (lower ..< upper) : nil
+    }
+
+    /// 将可能落在扩展字素簇内部的索引（如国旗 Emoji、ZWJ 序列或 NFD 组合音标）O(1) 对齐到合法的 `Character` 边界。
+    private static func alignRangeToCharacters(
+        _ range: Range<String.Index>,
+        in text: String,
+        bounds: Range<String.Index>
+    ) -> Range<String.Index>? {
+        let clampedLower = min(max(range.lowerBound, bounds.lowerBound), bounds.upperBound)
+        let clampedUpper = min(max(range.upperBound, bounds.lowerBound), bounds.upperBound)
+        guard clampedLower < clampedUpper else { return nil }
+
+        var lower = clampedLower
+        while lower > bounds.lowerBound, lower.samePosition(in: text) == nil {
+            lower = text.unicodeScalars.index(before: lower)
+        }
+        var upper = clampedUpper
+        while upper < bounds.upperBound, upper.samePosition(in: text) == nil {
+            upper = text.unicodeScalars.index(after: upper)
+        }
+
+        let finalLower = max(lower, bounds.lowerBound)
+        let finalUpper = min(upper, bounds.upperBound)
+        return finalLower < finalUpper ? (finalLower ..< finalUpper) : nil
     }
 
     private static func isTrimCharacter(_ ch: Character) -> Bool {

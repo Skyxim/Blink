@@ -954,8 +954,16 @@ public enum RuleProjection {
     }
 
     private static func trimmedRange(_ range: Range<String.Index>, in text: String) -> Range<String.Index>? {
-        var lower = range.lowerBound
-        var upper = range.upperBound
+        var lower = min(max(range.lowerBound, text.startIndex), text.endIndex)
+        var upper = min(max(range.upperBound, text.startIndex), text.endIndex)
+        guard lower < upper else { return nil }
+        while lower > text.startIndex, lower.samePosition(in: text) == nil {
+            lower = text.unicodeScalars.index(before: lower)
+        }
+        while upper < text.endIndex, upper.samePosition(in: text) == nil {
+            upper = text.unicodeScalars.index(after: upper)
+        }
+        guard lower < upper else { return nil }
         let trimSet = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         while lower < upper, text[lower].unicodeScalars.allSatisfy({ trimSet.contains($0) }) {
             lower = text.index(after: lower)

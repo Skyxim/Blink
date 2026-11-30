@@ -392,4 +392,65 @@ struct ScreenLayoutAnalyzerTests {
         #expect((denseGraph?.candidatesByID.count ?? 0) <= 340)
         #expect(denseMs < 15.0, "450-line dense fallback P25 took \(denseMs) ms (samples: \(denseSamplesMs), budget < 15 ms)")
     }
+
+    @Test("多标量字素安全回归：国旗 Emoji、ZWJ 序列、NFD 组合音标与紧邻货币符号切分零越界崩溃")
+    func multiScalarGraphemeAndCurrencyTokenizationNeverCrashes() {
+        let edgeCaseTexts = [
+            "🇨🇳中国¥100",
+            "港🇨🇳节点 01 延迟 42ms",
+            "🇭🇰香港专线 US$19.99/月",
+            "🇺🇸美国西岸 100$200 ¥¥300",
+            "👨‍👩‍👧‍👦家庭账单¥200.50元",
+            "e\u{0301}测试¥100 Cafe\u{0301}消费￥52,400元",
+            "价格$¥100 €100£200",
+            "🔥热门￥99 🍎苹果100元",
+        ]
+
+        let imageSize = CGSize(width: 1200, height: 800)
+        let cropRect = PixelRect(x: 0, y: 0, width: 1200, height: 800)
+        let lines = edgeCaseTexts.enumerated().map { idx, text in
+            OCRLine(
+                index: idx,
+                text: text,
+                bounds: PixelRect(x: 40, y: CGFloat(40 + idx * 42), width: 640, height: 24)
+            )
+        }
+
+        // 1. 直接验证 CandidateSpanTokenizer 对所有多标量字素行均返回合法非空且索引对齐的候选片段。
+        for line in lines {
+            let spans = CandidateSpanTokenizer.tokenize(
+                line: line,
+                structuralContext: .plain(tier: .body)
+            )
+            #expect(!spans.isEmpty, "expected non-empty spans for line: \(line.text)")
+            for span in spans {
+                #expect(span.range.lowerBound >= line.text.startIndex)
+                #expect(span.range.upperBound <= line.text.endIndex)
+                #expect(span.range.lowerBound < span.range.upperBound)
+                #expect(span.range.lowerBound.samePosition(in: line.text) != nil)
+                #expect(span.range.upperBound.samePosition(in: line.text) != nil)
+            }
+        }
+
+        // 2. 验证完整 ScreenLayoutAnalyzer + ScreenTextGraphBuilder + RuleProjection 链路均安全执行无崩溃。
+        let sceneGraph = ScreenLayoutAnalyzer.analyze(
+            ocrLines: lines,
+            visualDetections: [],
+            imageSize: imageSize,
+            cropRect: cropRect
+        )
+        #expect(!sceneGraph.candidatesByID.isEmpty)
+
+        let textGraph = ScreenTextGraphBuilder.build(
+            ocrLines: lines,
+            imageSize: imageSize,
+            cropRect: cropRect
+        )
+        let ruleResult = RuleProjection.analyze(
+            graph: textGraph,
+            ocrLines: lines,
+            config: .default
+        )
+        #expect(!ruleResult.stitchedSpansByHeadID.isEmpty)
+    }
 }
