@@ -31,6 +31,8 @@ public enum KeychainSecretStoreError: LocalizedError, Equatable, Sendable {
 
 /// 基于 macOS `Security.framework` 的 Keychain 密钥存储。
 /// 所有 API Key 仅保存在系统钥匙串，严禁写入 `UserDefaults` 或在日志中输出明文。
+/// 实例内置线程安全内存缓存：单次进程生命周期内同一账号最多触发一次系统钥匙串读取，
+/// 避免打开设置、引擎可用性探测与多次 AI 推理重复弹窗。
 public struct KeychainSecretStore: SecretStoring, Sendable {
     /// 默认 Keychain 服务名。
     public static let defaultService = "dev.blink.app.secrets"
@@ -40,9 +42,15 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
     public static let decisionsAPIKeyAccount = "decisions.api.key"
 
     public let service: String
+    private let cache = MemoryCache()
 
     public init(service: String = KeychainSecretStore.defaultService) {
         self.service = service
+    }
+
+    /// 清空进程内内存缓存，下次读取将重新向系统钥匙串查询。
+    public func invalidateCache() {
+        cache.clear()
     }
 
     /// 保存或更新指定账号的 API Key；当传入空字符串或纯空白时自动删除对应条目。
@@ -63,6 +71,7 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecSuccess {
+            cache.set(trimmed, for: account)
             return
         }
 
@@ -78,6 +87,7 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
                 BlinkLog.app.error("failed to update keychain secret for account \(account, privacy: .public), status: \(updateStatus)")
                 throw KeychainSecretStoreError.osStatus(updateStatus)
             }
+            cache.set(trimmed, for: account)
             return
         }
 
@@ -85,8 +95,12 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
         throw KeychainSecretStoreError.osStatus(addStatus)
     }
 
-    /// 读取指定账号的 API Key；条目不存在时返回 `nil`。
+    /// 读取指定账号的 API Key；命中实例内存缓存时直接返回，条目不存在时返回 `nil`。
     public func loadAPIKey(account: String = KeychainSecretStore.openAIAPIKeyAccount) throws -> String? {
+        if let cached = cache.get(account: account) {
+            return cached
+        }
+
         let baseQuery = makeBaseQuery(account: account)
         var query = baseQuery
         query[kSecReturnData as String] = kCFBooleanTrue
@@ -100,6 +114,7 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
             status = SecItemCopyMatching(fallbackQuery as CFDictionary, &result)
         }
         if status == errSecItemNotFound {
+            cache.set(nil, for: account)
             return nil
         }
         guard status == errSecSuccess else {
@@ -109,6 +124,7 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
         guard let data = result as? Data, let secret = String(data: data, encoding: .utf8) else {
             throw KeychainSecretStoreError.unexpectedData
         }
+        cache.set(secret, for: account)
         return secret
     }
 
@@ -122,6 +138,30 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             BlinkLog.app.error("failed to delete keychain secret for account \(account, privacy: .public), status: \(status)")
             throw KeychainSecretStoreError.osStatus(status)
+        }
+        cache.set(nil, for: account)
+    }
+
+    private final class MemoryCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: String?] = [:]
+
+        func get(account: String) -> String?? {
+            lock.withLock {
+                entries[account]
+            }
+        }
+
+        func set(_ value: String?, for account: String) {
+            lock.withLock {
+                entries[account] = value
+            }
+        }
+
+        func clear() {
+            lock.withLock {
+                entries.removeAll()
+            }
         }
     }
 

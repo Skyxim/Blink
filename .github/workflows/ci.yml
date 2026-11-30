@@ -64,8 +64,102 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO
 
+      - name: 检测可选 Proton Pass 签名配置
+        id: codesign_secrets
+        env:
+          PROTON_PASS_PAT: ${{ secrets.PROTON_PASS_PAT }}
+        run: |
+          if [[ -n "${PROTON_PASS_PAT}" ]]; then
+            echo "has_proton_pass=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_proton_pass=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 从 Proton Pass 加载可选自签名证书
+        if: steps.codesign_secrets.outputs.has_proton_pass == 'true'
+        continue-on-error: true
+        uses: protonpass/load-secret-action@v1.1.0
+        with:
+          personal-access-token: ${{ secrets.PROTON_PASS_PAT }}
+          export-env: true
+        env:
+          BLINK_CODESIGN_P12_BASE64: "pass://Env/blink/BLINK_CODESIGN_P12_BASE64"
+          BLINK_CODESIGN_P12_PASSWORD: "pass://Env/blink/BLINK_CODESIGN_P12_PASSWORD"
+          BLINK_CODESIGN_IDENTITY: "pass://Env/blink/BLINK_CODESIGN_IDENTITY"
+
+      - name: 导入可选自签名代码签名证书
+        id: codesign
+        env:
+          FALLBACK_P12_BASE64: ${{ secrets.BLINK_CODESIGN_P12_BASE64 }}
+          FALLBACK_P12_PASSWORD: ${{ secrets.BLINK_CODESIGN_P12_PASSWORD }}
+          FALLBACK_SIGN_IDENTITY: ${{ secrets.BLINK_CODESIGN_IDENTITY }}
+        run: |
+          P12_BASE64="${BLINK_CODESIGN_P12_BASE64:-${FALLBACK_P12_BASE64:-}}"
+          P12_PASSWORD="${BLINK_CODESIGN_P12_PASSWORD:-${FALLBACK_P12_PASSWORD:-}}"
+          SIGN_IDENTITY_INPUT="${BLINK_CODESIGN_IDENTITY:-${FALLBACK_SIGN_IDENTITY:-}}"
+
+          if [[ -z "${P12_BASE64}" || -z "${P12_PASSWORD}" ]]; then
+            echo "未配置 Proton Pass 或仓库自签名证书，使用默认 ad-hoc (-) 签名。"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "keychain=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BUILD_KEYCHAIN="${RUNNER_TEMP}/blink-signing.keychain-db"
+          P12_FILE="${RUNNER_TEMP}/blink-signing.p12"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "${P12_BASE64}" | base64 --decode > "${P12_FILE}"
+          chmod 600 "${P12_FILE}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${BUILD_KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${BUILD_KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${BUILD_KEYCHAIN}"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${BUILD_KEYCHAIN}" "${EXISTING_KEYCHAINS[@]}"
+
+          security import "${P12_FILE}" \
+            -k "${BUILD_KEYCHAIN}" \
+            -P "${P12_PASSWORD}" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${BUILD_KEYCHAIN}" >/dev/null
+          rm -f "${P12_FILE}"
+
+          RESOLVED_IDENTITY="${SIGN_IDENTITY_INPUT}"
+          if [[ -z "${RESOLVED_IDENTITY}" ]]; then
+            RESOLVED_IDENTITY="$(security find-certificate -a -p "${BUILD_KEYCHAIN}" | openssl x509 -noout -subject -nameopt RFC2253 | sed -n 's/.*CN=\([^,]*\).*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "${RESOLVED_IDENTITY}" ]]; then
+            echo "error: failed to resolve certificate CN from BLINK_CODESIGN_P12_BASE64" >&2
+            exit 1
+          fi
+
+          echo "已导入稳定自签名证书：${RESOLVED_IDENTITY}"
+          echo "identity=${RESOLVED_IDENTITY}" >> "$GITHUB_OUTPUT"
+          echo "keychain=${BUILD_KEYCHAIN}" >> "$GITHUB_OUTPUT"
+
       - name: 验证 Release 构建与 DMG 打包
-        run: ./scripts/package-dmg.sh --version "ci-${{ github.run_number }}" --output-dir dist
+        run: |
+          ARGS=(--version "ci-${{ github.run_number }}" --output-dir dist --sign-identity "${{ steps.codesign.outputs.identity }}")
+          if [[ -n "${{ steps.codesign.outputs.keychain }}" ]]; then
+            ARGS+=(--keychain "${{ steps.codesign.outputs.keychain }}")
+          fi
+          ./scripts/package-dmg.sh "${ARGS[@]}"
+
+      - name: 清理临时签名钥匙串
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/blink-signing.p12"
+          if [[ -f "${RUNNER_TEMP}/blink-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/blink-signing.keychain-db" || rm -f "${RUNNER_TEMP}/blink-signing.keychain-db"
+          fi
 
       - name: 上传构建与打包产物
         uses: actions/upload-artifact@v4

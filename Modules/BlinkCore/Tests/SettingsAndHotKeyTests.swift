@@ -227,6 +227,10 @@ struct SettingsAndHotKeyTests {
         try store.saveAPIKey("sk-test-placeholder-value-2", account: account)
         #expect(try store.loadAPIKey(account: account) == "sk-test-placeholder-value-2")
 
+        // 清空进程内内存缓存后仍可从真实钥匙串准确读回最新密钥。
+        store.invalidateCache()
+        #expect(try store.loadAPIKey(account: account) == "sk-test-placeholder-value-2")
+
         // 传入空白字符串自动删除条目。
         try store.saveAPIKey("   ", account: account)
         #expect(try store.loadAPIKey(account: account) == nil)

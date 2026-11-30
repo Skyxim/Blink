@@ -10,6 +10,7 @@ VERSION=""
 OUTPUT_DIR="$REPO_ROOT/dist"
 APP_PATH=""
 SIGN_IDENTITY="${BLINK_SIGN_IDENTITY:--}"
+SIGN_KEYCHAIN="${BLINK_SIGN_KEYCHAIN:-}"
 
 usage() {
     cat <<'EOF'
@@ -19,7 +20,8 @@ usage() {
   --version <ver>         指定产物版本号（默认从当前 Git tag 提取，或回退为 0.1.0）
   --output-dir <dir>      指定输出目录（默认: dist）
   --app-path <path>       指定已构建的 Blink.app 路径（未指定时自动执行 Release 构建）
-  --sign-identity <name>  指定签名身份（默认 "-" 即无证书 ad-hoc；本机可传 "Blink Local CodeSign" 保持权限持久化）
+  --sign-identity <name>  指定签名身份（默认 "-" 即无证书 ad-hoc；传入自签名证书 CN 如 "Blink Local CodeSign" 可固定签名身份，持久化 Keychain 与 TCC 权限）
+  --keychain <path>       指定包含签名证书的钥匙串路径（CI 临时钥匙串场景使用）
   -h, --help              显示帮助信息
 EOF
 }
@@ -44,6 +46,11 @@ while [[ $# -gt 0 ]]; do
         --sign-identity)
             [[ $# -ge 2 ]] || { echo "error: --sign-identity requires an argument" >&2; exit 1; }
             SIGN_IDENTITY="$2"
+            shift 2
+            ;;
+        --keychain)
+            [[ $# -ge 2 ]] || { echo "error: --keychain requires an argument" >&2; exit 1; }
+            SIGN_KEYCHAIN="$2"
             shift 2
             ;;
         -h|--help)
@@ -96,7 +103,9 @@ if [[ -z "$APP_PATH" ]]; then
     fi
 
     DERIVED_DATA_DIR="$TMP_DIR/DerivedData"
-    echo "正在使用签名身份 (${SIGN_IDENTITY}) 构建 Release 版本 Blink.app..."
+    # 构建阶段统一采用 ad-hoc 签名，避免在无根信任的临时 CI 钥匙串下被 xcodebuild 拒绝；
+    # 若指定了自签名证书，将在后续暂存阶段统一以固定 Designated Requirement 精确重签全部二进制。
+    echo "正在构建 Release 版本 Blink.app..."
     (
         cd "$REPO_ROOT"
         xcodebuild build \
@@ -108,7 +117,7 @@ if [[ -z "$APP_PATH" ]]; then
             ARCHS=arm64 \
             SYMROOT="$DERIVED_DATA_DIR/Build/Products" \
             OBJROOT="$DERIVED_DATA_DIR/Build/Intermediates.noindex" \
-            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             ${EXTRA_XCODE_ARGS[@]+"${EXTRA_XCODE_ARGS[@]}"}
     )
@@ -120,26 +129,53 @@ if [[ ! -d "$APP_PATH" ]]; then
     exit 1
 fi
 
-# 准备打包暂存目录（如传入外部 --app-path 且指定了非 ad-hoc 签名身份，则对暂存副本执行重签）
+# 准备打包暂存目录
 STAGING_DIR="$TMP_DIR/staging"
 mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
 ditto "$APP_PATH" "$STAGING_DIR/Blink.app"
 STAGED_APP="$STAGING_DIR/Blink.app"
 
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    CURRENT_SIGN_INFO="$(codesign -dvv "$STAGED_APP" 2>&1 || true)"
-    if ! grep -q "^Authority=${SIGN_IDENTITY}$" <<<"$CURRENT_SIGN_INFO"; then
-        echo "正在使用本地签名身份 (${SIGN_IDENTITY}) 重签暂存 Blink.app..."
-        if [[ -d "$STAGED_APP/Contents/Frameworks" ]]; then
-            find "$STAGED_APP/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' item; do
-                codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp=none "$item"
-            done
-        fi
-        codesign --force --sign "$SIGN_IDENTITY" --options runtime --preserve-metadata=entitlements --timestamp=none "$STAGED_APP"
+    CERT_LOOKUP_ARGS=(-c "$SIGN_IDENTITY" -Z)
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+        CERT_LOOKUP_ARGS+=("$SIGN_KEYCHAIN")
     fi
+    CERT_SHA1="$(security find-certificate "${CERT_LOOKUP_ARGS[@]}" 2>/dev/null | awk '/SHA-1 hash:/ {print tolower($3); exit}')"
+    if [[ -z "$CERT_SHA1" || ! "$CERT_SHA1" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "error: failed to resolve SHA-1 fingerprint for certificate '${SIGN_IDENTITY}'" >&2
+        exit 1
+    fi
+
+    APP_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGED_APP/Contents/Info.plist" 2>/dev/null || echo 'dev.blink.app')"
+    KEYCHAIN_FLAGS=()
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+        KEYCHAIN_FLAGS+=(--keychain "$SIGN_KEYCHAIN")
+    fi
+
+    # 显式写入绑定 Bundle ID + 叶子证书 SHA-1 的稳定 Designated Requirement，
+    # 防止在未预信任证书的 CI Runner 上退化为随每次构建变化的 cdhash（否则 Keychain ACL 与 TCC 权限每次更新都会失效）。
+    echo "正在使用证书 (${SIGN_IDENTITY}, SHA-1: ${CERT_SHA1}) 签名暂存 Blink.app..."
+    if [[ -d "$STAGED_APP/Contents/Frameworks" ]]; then
+        find "$STAGED_APP/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' item; do
+            ITEM_DR="=designated => certificate leaf = H\"${CERT_SHA1}\""
+            if [[ -f "$item/Resources/Info.plist" ]]; then
+                ITEM_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$item/Resources/Info.plist" 2>/dev/null || true)"
+                if [[ -n "$ITEM_ID" ]]; then
+                    ITEM_DR="=designated => identifier \"${ITEM_ID}\" and certificate leaf = H\"${CERT_SHA1}\""
+                fi
+            fi
+            codesign --force --sign "$CERT_SHA1" ${KEYCHAIN_FLAGS[@]+"${KEYCHAIN_FLAGS[@]}"} \
+                --options runtime --timestamp=none --requirements "$ITEM_DR" "$item"
+        done
+    fi
+
+    APP_DR="=designated => identifier \"${APP_BUNDLE_ID}\" and certificate leaf = H\"${CERT_SHA1}\""
+    codesign --force --sign "$CERT_SHA1" ${KEYCHAIN_FLAGS[@]+"${KEYCHAIN_FLAGS[@]}"} \
+        --options runtime --preserve-metadata=entitlements --timestamp=none \
+        --requirements "$APP_DR" "$STAGED_APP"
 fi
 
-# 校验签名：默认 ad-hoc 模式严格确保无组织 TeamIdentifier 与外部证书；指定签名身份时校验完整性与证书主题匹配
+# 校验签名：默认 ad-hoc 模式严格确保无组织 TeamIdentifier 与外部证书；指定签名身份时校验完整性、证书主题与稳定 Designated Requirement
 echo "正在校验 Blink.app 签名信息..."
 codesign --verify --deep --strict "$STAGED_APP"
 SIGN_INFO="$(codesign -dvv "$STAGED_APP" 2>&1)"
@@ -161,7 +197,13 @@ else
         echo "$SIGN_INFO" >&2
         exit 1
     fi
-    echo "签名校验通过：已使用指定签名身份 (${SIGN_IDENTITY})。"
+    DR_INFO="$(codesign -d -r - "$STAGED_APP" 2>&1)"
+    if grep -q "cdhash" <<<"$DR_INFO" || ! grep -q "certificate leaf = H\"" <<<"$DR_INFO"; then
+        echo "error: designated requirement is not pinned to certificate leaf (would break Keychain/TCC persistence)" >&2
+        echo "$DR_INFO" >&2
+        exit 1
+    fi
+    echo "签名校验通过：已使用稳定证书 (${SIGN_IDENTITY})，Designated Requirement 已锁定证书指纹。"
 fi
 
 # 校验 MLX 着色器资源：确保 Blink.app 内包含 mlx-swift 所需的 default.metallib
