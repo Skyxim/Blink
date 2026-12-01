@@ -314,7 +314,8 @@ public final class OverlayView: NSView {
     public func renderSelectingState(
         snapViewRect: CGRect?,
         cursorViewPoint: CGPoint?,
-        axDepthHint: String?
+        axDepthHint: String?,
+        customShortcutHint: String? = nil
     ) {
         currentSelectionViewRect = nil
         showsResizeHandles = false
@@ -365,7 +366,9 @@ public final class OverlayView: NSView {
             } else {
                 magnifierView.selectionPixelSize = nil
             }
-            if axDepthHint != nil {
+            if let customShortcutHint {
+                magnifierView.shortcutHint = customShortcutHint
+            } else if axDepthHint != nil {
                 magnifierView.shortcutHint = "⏎ 截图 · ⇧ 扩大父级"
             } else if snapViewRect != nil {
                 magnifierView.shortcutHint = "⏎ 截图 · C 取色"

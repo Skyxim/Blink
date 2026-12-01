@@ -325,7 +325,17 @@ struct SettingsAndHotKeyTests {
     @Test("HotKeyDescriptor.displayString 正确格式化功能键与修饰键组合")
     func hotKeyDescriptorDisplayString() {
         #expect(HotKeyDescriptor.defaultCapture.displayString == "F1")
+        #expect(HotKeyDescriptor.defaultCaptureOCR.displayString == "F2")
         #expect(HotKeyDescriptor.defaultPin.displayString == "F3")
+
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .capture) == .defaultCapture)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .captureOCR) == .defaultCaptureOCR)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .pinClipboard) == .defaultPin)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .capturePin) == nil)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .captureAIRedact) == nil)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .captureQuickSave) == nil)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .captureAssistant) == nil)
+        #expect(HotKeyDescriptor.defaultDescriptor(for: .captureFullscreen) == nil)
 
         let cmdShift4 = HotKeyDescriptor(
             keyCode: HotKeyDescriptor.KeyCode.num4,
@@ -347,5 +357,136 @@ struct SettingsAndHotKeyTests {
             modifiers: HotKeyDescriptor.Modifiers.option
         )
         #expect(optionSpace.displayString == "⌥Space")
+    }
+
+    @Test("AppSettings 全局快捷键支持显式停用持久化、旧版 JSON 默认回退与按动作读写")
+    func appSettingsOptionalHotKeysPersistence() throws {
+        // 1. 旧版 JSON 缺少全部直达快捷键键时：核心三项回退 F1/F2/F3，其余可选直达模式保持 nil。
+        let legacyData = Data("{}".utf8)
+        let fromLegacy = try JSONDecoder().decode(AppSettings.self, from: legacyData)
+        #expect(fromLegacy.hotKey(for: .capture) == .defaultCapture)
+        #expect(fromLegacy.hotKey(for: .captureOCR) == .defaultCaptureOCR)
+        #expect(fromLegacy.hotKey(for: .pinClipboard) == .defaultPin)
+        #expect(fromLegacy.hotKey(for: .capturePin) == nil)
+        #expect(fromLegacy.hotKey(for: .captureAIRedact) == nil)
+        #expect(fromLegacy.hotKey(for: .captureQuickSave) == nil)
+        #expect(fromLegacy.hotKey(for: .captureAssistant) == nil)
+        #expect(fromLegacy.hotKey(for: .captureFullscreen) == nil)
+
+        // 2. 显式停用核心快捷键（置 nil）并为直达模式绑定快捷键，编码再解码后不得反弹回默认值。
+        var customized = AppSettings.default
+        let pinHotKey = HotKeyDescriptor(
+            keyCode: HotKeyDescriptor.KeyCode.p,
+            modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+        )
+        let aiHotKey = HotKeyDescriptor(
+            keyCode: HotKeyDescriptor.KeyCode.d,
+            modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+        )
+        let fullHotKey = HotKeyDescriptor(
+            keyCode: HotKeyDescriptor.KeyCode.f8,
+            modifiers: 0
+        )
+
+        customized.setHotKey(nil, for: .capture)
+        customized.setHotKey(nil, for: .captureOCR)
+        customized.setHotKey(pinHotKey, for: .capturePin)
+        customized.setHotKey(aiHotKey, for: .captureAIRedact)
+        customized.setHotKey(fullHotKey, for: .captureFullscreen)
+
+        let encoded = try JSONEncoder().encode(customized)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        #expect(decoded.hotKey(for: .capture) == nil)
+        #expect(decoded.hotKey(for: .captureOCR) == nil)
+        #expect(decoded.hotKey(for: .pinClipboard) == .defaultPin)
+        #expect(decoded.hotKey(for: .capturePin) == pinHotKey)
+        #expect(decoded.hotKey(for: .captureAIRedact) == aiHotKey)
+        #expect(decoded.hotKey(for: .captureFullscreen) == fullHotKey)
+        #expect(decoded.hotKey(for: .captureQuickSave) == nil)
+        #expect(decoded.hotKey(for: .captureAssistant) == nil)
+    }
+
+    @Test("OverlayShortcutResolver 正确解析截图模式内工具、智能打码、OCR 与直达模式边界")
+    func overlayShortcutResolverMatrix() {
+        let selectingStandard = OverlayShortcutContext(phase: .selecting, mode: .standard)
+        let adjustingStandard = OverlayShortcutContext(phase: .adjusting, mode: .standard)
+        let annotatingRect = OverlayShortcutContext(
+            phase: .annotating,
+            mode: .standard,
+            activeToolIsStyleAdjustable: true
+        )
+        let annotatingRedaction = OverlayShortcutContext(
+            phase: .annotating,
+            mode: .standard,
+            activeToolIsStyleAdjustable: false
+        )
+
+        // 1. 选区前支持 ⌘A 全选当前屏、C 取色，以及 O/D/P/E/1–7/M/⌘K 悬停吸附直达
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.a, modifiers: .command, context: selectingStandard) == .selectFullScreen)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.c, modifiers: [], context: selectingStandard) == .copyPixelColor)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.o, modifiers: [], context: selectingStandard) == .runOCRCopy)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.d, modifiers: [], context: selectingStandard) == .runAIRedaction)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.p, modifiers: [], context: selectingStandard) == .pinSelection)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.e, modifiers: [], context: selectingStandard) == .openAssistant)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.m, modifiers: [], context: selectingStandard) == .activateOrCycleRedactionBrush)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.k, modifiers: .command, context: selectingStandard) == .openCustomDirective)
+        // 选区前 V / H / ⌘Z 不触发
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.v, modifiers: [], context: selectingStandard) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.h, modifiers: [], context: selectingStandard) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.z, modifiers: .command, context: selectingStandard) == nil)
+
+        // 2. 数字 1–7 严格按顺序映射工具（覆盖 macOS num5=0x17 / num6=0x16 键码）
+        let toolKeyPairs: [(UInt32, OverlayShortcutTool)] = [
+            (HotKeyDescriptor.KeyCode.num1, .rect),
+            (HotKeyDescriptor.KeyCode.num2, .ellipse),
+            (HotKeyDescriptor.KeyCode.num3, .arrow),
+            (HotKeyDescriptor.KeyCode.num4, .pen),
+            (HotKeyDescriptor.KeyCode.num5, .redactionBrush),
+            (HotKeyDescriptor.KeyCode.num6, .text),
+            (HotKeyDescriptor.KeyCode.num7, .counter),
+        ]
+        for (keyCode, expectedTool) in toolKeyPairs {
+            #expect(OverlayShortcutResolver.resolve(keyCode: keyCode, modifiers: [], context: adjustingStandard) == .toggleTool(expectedTool))
+        }
+
+        // 3. 选区确认后：H 原图对比、V 退回选择、方向键 1px/10px 微调、撤销重做、删除选中标注
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.h, modifiers: [], context: adjustingStandard) == .toggleOriginalPreview)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.v, modifiers: [], context: annotatingRect) == .exitToolToSelect)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.leftArrow, modifiers: [], context: adjustingStandard) == .nudgeSelection(dx: -1, dy: 0))
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.downArrow, modifiers: .shift, context: adjustingStandard) == .nudgeSelection(dx: 0, dy: 10))
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.z, modifiers: .command, context: adjustingStandard) == .undo)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.z, modifiers: [.command, .shift], context: adjustingStandard) == .redo)
+
+        let withSelectedAnnotation = OverlayShortcutContext(phase: .adjusting, mode: .standard, hasSelectedAnnotation: true)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.delete, modifiers: [], context: withSelectedAnnotation) == .deleteSelectedAnnotation)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.delete, modifiers: [], context: adjustingStandard) == nil)
+
+        // 4. [ / ] 仅在可调样式标注工具激活时生效，打码笔激活时不触发
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.leftBracket, modifiers: [], context: annotatingRect) == .adjustStyleSize(increase: false))
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.rightBracket, modifiers: [], context: annotatingRect) == .adjustStyleSize(increase: true))
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.rightBracket, modifiers: [], context: annotatingRedaction) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.rightBracket, modifiers: [], context: adjustingStandard) == nil)
+
+        // 5. 拖拽框选中屏蔽工具与终结键，仅保留 Esc 与 C 取色
+        let draggingSelecting = OverlayShortcutContext(phase: .selecting, mode: .standard, isDragging: true)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.escape, modifiers: [], context: draggingSelecting) == .cancel)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.c, modifiers: [], context: draggingSelecting) == .copyPixelColor)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.o, modifiers: [], context: draggingSelecting) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.return, modifiers: [], context: draggingSelecting) == nil)
+
+        // 6. 直达模式（如 .ocr）屏蔽标注工具与保存面板，但支持 Esc / Return / ⌘C / ⌘A / C 取色与同模式确认键
+        let directOCR = OverlayShortcutContext(phase: .selecting, mode: .ocr)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.escape, modifiers: [], context: directOCR) == .cancel)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.return, modifiers: [], context: directOCR) == .confirmCopy)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.a, modifiers: .command, context: directOCR) == .selectFullScreen)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.o, modifiers: [], context: directOCR) == .confirmCopy)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.c, modifiers: [], context: directOCR) == .copyPixelColor)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.num1, modifiers: [], context: directOCR) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.d, modifiers: [], context: directOCR) == nil)
+        #expect(OverlayShortcutResolver.resolve(keyCode: HotKeyDescriptor.KeyCode.s, modifiers: .command, context: directOCR) == nil)
+
+        // 7. 速查表目录非空且涵盖主要分组
+        #expect(OverlayShortcutCatalog.sections.count == 3)
+        #expect(OverlayShortcutCatalog.sections.allSatisfy { !$0.items.isEmpty })
     }
 }

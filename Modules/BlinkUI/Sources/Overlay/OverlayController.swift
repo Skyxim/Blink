@@ -55,6 +55,7 @@ public final class OverlayController {
     // MARK: - 依赖与回调
 
     private let frames: [CapturedFrame]
+    private let mode: CaptureMode
     private let axHitTester: any ElementHitTesting
     private let redactionPipeline: any RedactionPipeline
     private let renderer: DocumentRenderer
@@ -67,6 +68,8 @@ public final class OverlayController {
     public var onSaveCompleted: ((CaptureDocument, URL?) -> Void)?
     public var onPinRequested: ((CaptureDocument) -> Void)?
     public var onOpenAssistantRequested: ((AssistantHandoffPayload) -> Void)?
+    public var onDirectOCRCompleted: ((String, NSRect) -> Void)?
+    public var onDirectQuickSaveCompleted: ((CaptureDocument, BlinkSaveOutcome, NSRect) -> Void)?
     public var onCancelled: (() -> Void)?
 
     // MARK: - 运行时状态
@@ -113,12 +116,15 @@ public final class OverlayController {
     private var axQueryTask: Task<Void, Never>?
     private var redactionTask: Task<Void, Never>?
     private var ocrCopyTask: Task<Void, Never>?
+    /// 处于直达模式异步执行期（如直接 OCR 识别中）时锁定界面防止误拖。
+    private var isRunningDirectAction = false
     private var isDismissed = false
 
     // MARK: - 初始化与展示
 
     public init(
         frames: [CapturedFrame],
+        mode: CaptureMode = .standard,
         axHitTester: any ElementHitTesting,
         redactionPipeline: any RedactionPipeline,
         renderer: DocumentRenderer,
@@ -127,6 +133,7 @@ public final class OverlayController {
         presetStore: PromptPresetStore
     ) {
         self.frames = frames
+        self.mode = mode
         self.axHitTester = axHitTester
         self.redactionPipeline = redactionPipeline
         self.renderer = renderer
@@ -188,6 +195,7 @@ public final class OverlayController {
             targetPanel.orderFrontRegardless()
             targetPanel.makeKeyAndOrderFront(nil)
             targetPanel.makeFirstResponder(targetPanel.overlayView)
+            showModeBannerIfNeeded(on: targetPanel)
         }
     }
 
@@ -195,6 +203,7 @@ public final class OverlayController {
     public func dismiss() {
         guard !isDismissed else { return }
         isDismissed = true
+        isRunningDirectAction = false
 
         axQueryTask?.cancel()
         axQueryTask = nil
@@ -272,7 +281,7 @@ public final class OverlayController {
     }
 
     private func handleMouseEntered(panel: OverlayPanel) {
-        guard phase == .selecting, dragOperation == nil else { return }
+        guard phase == .selecting, dragOperation == nil, !isRunningDirectAction else { return }
         switchActivePanel(to: panel)
     }
 
@@ -291,12 +300,13 @@ public final class OverlayController {
         axQueryTask?.cancel()
         targetPanel.makeKeyAndOrderFront(nil)
         targetPanel.makeFirstResponder(targetPanel.overlayView)
+        showModeBannerIfNeeded(on: targetPanel)
     }
 
     // MARK: - 悬停窗口与 AX 吸附
 
     private func handleMouseMoved(in panel: OverlayPanel, viewPoint: CGPoint) {
-        guard phase == .selecting, dragOperation == nil else { return }
+        guard phase == .selecting, dragOperation == nil, !isRunningDirectAction else { return }
         guard panel.overlayView.frameData.displayID == activeDisplayID else { return }
 
         lastCursorViewPoint = viewPoint
@@ -378,13 +388,69 @@ public final class OverlayController {
         panel.overlayView.renderSelectingState(
             snapViewRect: snapViewRect,
             cursorViewPoint: cursorViewPoint,
-            axDepthHint: axHint
+            axDepthHint: axHint,
+            customShortcutHint: modeMagnifierHint(hasAXHierarchy: axHint != nil, hasSnapRect: snapViewRect != nil)
         )
+    }
+
+    private func modeBannerMessage() -> String? {
+        switch mode {
+        case .standard:
+            nil
+        case .ocr:
+            "OCR 识别模式 · 框选区域或按 ⏎ / ⌘A 提取文字（Esc 退出）"
+        case .pin:
+            "直接贴图模式 · 框选区域或按 ⏎ / ⌘A 置顶贴图（Esc 退出）"
+        case .aiRedact:
+            "AI 打码模式 · 框选区域或按 ⏎ / ⌘A 立即隐私打码（Esc 退出）"
+        case .quickSave:
+            "快速保存模式 · 框选区域或按 ⏎ / ⌘A 保存到默认目录（Esc 退出）"
+        case .assistant:
+            "辅助工作台模式 · 框选区域或按 ⏎ / ⌘A 进入精细编辑（Esc 退出）"
+        }
+    }
+
+    private func showModeBannerIfNeeded(on panel: OverlayPanel) {
+        guard phase == .selecting, !isRunningDirectAction, let message = modeBannerMessage() else { return }
+        let screenFrame = panel.overlayView.frameData.geometry.appKitFrame.rect
+        toolbarPanel.showStatus(
+            message,
+            isProgress: false,
+            tone: .neutral,
+            autoDismissAfter: nil,
+            in: screenFrame
+        )
+    }
+
+    private func modeMagnifierHint(hasAXHierarchy: Bool, hasSnapRect: Bool) -> String? {
+        let actionLabel: String
+        switch mode {
+        case .standard:
+            return nil
+        case .ocr:
+            actionLabel = "⏎ 识别文字"
+        case .pin:
+            actionLabel = "⏎ 直接贴图"
+        case .aiRedact:
+            actionLabel = "⏎ AI 打码"
+        case .quickSave:
+            actionLabel = "⏎ 快速保存"
+        case .assistant:
+            actionLabel = "⏎ 辅助编辑"
+        }
+        if hasAXHierarchy {
+            return "\(actionLabel) · ⇧ 扩大父级"
+        }
+        if hasSnapRect {
+            return "\(actionLabel) · C 取色"
+        }
+        return "C 取色 · ⇧ 切换格式"
     }
 
     // MARK: - 选区拖拽、移动与 8 控点缩放
 
     private func handleMouseDown(in panel: OverlayPanel, viewPoint: CGPoint, event: NSEvent) {
+        guard !isRunningDirectAction else { return }
         let displayID = panel.overlayView.frameData.displayID
 
         switch phase {
@@ -505,7 +571,7 @@ public final class OverlayController {
                     height: max(4, abs(clampedPoint.y - startViewPoint.y))
                 )
             }
-            confirmInitialSelection(confirmedViewRect, in: panel)
+            handleConfirmedSelection(confirmedViewRect, in: panel)
 
         case let .movingSelection(startViewPoint, initialRect):
             let dx = clampedPoint.x - startViewPoint.x
@@ -571,7 +637,35 @@ public final class OverlayController {
 
     // MARK: - 选区确认与共享画布挂载
 
-    private func confirmInitialSelection(_ rawViewRect: CGRect, in panel: OverlayPanel) {
+    private func handleConfirmedSelection(_ rawViewRect: CGRect, in panel: OverlayPanel) {
+        switch mode {
+        case .standard:
+            confirmInitialSelection(rawViewRect, in: panel, allowAutoFastRedaction: true)
+
+        case .aiRedact:
+            confirmInitialSelection(rawViewRect, in: panel, allowAutoFastRedaction: false)
+            let activePreset = presetStore.presets.first { $0.id == selectedPresetID }
+            performAIRedaction(preset: activePreset, customDirective: nil)
+
+        case .ocr:
+            performDirectOCR(forViewRect: rawViewRect, in: panel)
+
+        case .pin:
+            performDirectPin(forViewRect: rawViewRect, in: panel)
+
+        case .quickSave:
+            performDirectQuickSave(forViewRect: rawViewRect, in: panel)
+
+        case .assistant:
+            performDirectOpenAssistant(forViewRect: rawViewRect, in: panel)
+        }
+    }
+
+    private func confirmInitialSelection(
+        _ rawViewRect: CGRect,
+        in panel: OverlayPanel,
+        allowAutoFastRedaction: Bool = true
+    ) {
         let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
         guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
 
@@ -629,7 +723,7 @@ public final class OverlayController {
         }
 
         // 开启「选区后自动快速打码」时立即后台静默运行快速通道。
-        if settingsStore.settings.autoFastRedactOnSelection {
+        if allowAutoFastRedaction, settingsStore.settings.autoFastRedactOnSelection {
             performAutoFastRedaction(for: newDocument)
         }
     }
@@ -738,6 +832,7 @@ public final class OverlayController {
         let windowPt = panel.convertPoint(fromScreen: mouseAppKit)
         let localPt = panel.overlayView.convert(windowPt, from: nil)
         handleMouseMoved(in: panel, viewPoint: localPt)
+        showModeBannerIfNeeded(on: panel)
     }
 
     private func cancelActiveRedaction() {
@@ -749,7 +844,7 @@ public final class OverlayController {
     // MARK: - 键盘与分级取消
 
     private func handleFlagsChanged(_ event: NSEvent, in panel: OverlayPanel) {
-        guard phase == .selecting, dragOperation == nil else { return }
+        guard phase == .selecting, dragOperation == nil, !isRunningDirectAction else { return }
         guard panel.overlayView.frameData.displayID == activeDisplayID else { return }
         // 仅在 Shift 按下瞬间触发，避免松开重复触发。
         guard event.keyCode == 0x38 || event.keyCode == 0x3C,
@@ -767,107 +862,228 @@ public final class OverlayController {
     }
 
     private func handleKeyDown(_ event: NSEvent, in panel: OverlayPanel) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if isRunningDirectAction {
+            if UInt32(event.keyCode) == HotKeyDescriptor.KeyCode.escape {
+                handleSecondaryCancel(in: panel)
+                return true
+            }
+            return true
+        }
 
-        // Esc：分级取消
-        if event.keyCode == 0x35 {
+        let modifiers = Self.shortcutModifiers(from: event.modifierFlags)
+        let shortcutPhase: OverlayShortcutPhase = switch phase {
+        case .selecting: .selecting
+        case .adjusting: .adjusting
+        case .annotating: .annotating
+        }
+        let context = OverlayShortcutContext(
+            phase: shortcutPhase,
+            mode: mode,
+            isDragging: dragOperation != nil,
+            hasSelectedAnnotation: canvasView?.selectedAnnotationID != nil,
+            activeToolIsStyleAdjustable: activeTool != nil && activeTool?.isRedactionTool == false
+        )
+
+        guard let command = OverlayShortcutResolver.resolve(
+            keyCode: UInt32(event.keyCode),
+            modifiers: modifiers,
+            context: context
+        ) else {
+            return false
+        }
+
+        executeShortcutCommand(command, in: panel)
+        return true
+    }
+
+    private func executeShortcutCommand(_ command: OverlayShortcutCommand, in panel: OverlayPanel) {
+        switch command {
+        case .cancel:
             handleSecondaryCancel(in: panel)
-            return true
-        }
 
-        // Return / Enter：确认复制并退出（选区前悬停自动吸附窗口/元素时直接截图复制并退出）
-        if event.keyCode == 0x24 || event.keyCode == 0x4C,
-           flags.subtracting([.numericPad, .function]).isEmpty
-        {
+        case .confirmCopy:
             if phase == .selecting {
-                guard dragOperation == nil else { return true }
-                performDirectSnapCopyAndFinish(in: panel)
-                return true
-            }
-            performCopyAndFinish()
-            return true
-        }
-
-        // ⌘C：复制扁平图并退出（选区前同样支持直接复制当前自动吸附目标）
-        if flags == .command, event.keyCode == 0x08 {
-            if phase == .selecting {
-                guard dragOperation == nil else { return true }
-                performDirectSnapCopyAndFinish(in: panel)
-                return true
-            }
-            performCopyAndFinish()
-            return true
-        }
-
-        // ⌘S / ⌥⌘S：保存截图（选区前先锁定当前自动吸附目标再触发保存）
-        if (flags == .command || flags == [.command, .option]), event.keyCode == 0x01 {
-            let quickSave = flags.contains(.option)
-            if phase == .selecting {
-                guard dragOperation == nil else { return true }
                 let targetPanel = activePanel() ?? panel
                 axQueryTask?.cancel()
-                confirmInitialSelection(resolvedSnapViewRect(in: targetPanel), in: targetPanel)
-                performSave(quickSave: quickSave)
-                return true
+                let snapRect = resolvedSnapViewRect(in: targetPanel)
+                if mode == .standard {
+                    performDirectSnapCopyAndFinish(in: targetPanel)
+                } else {
+                    handleConfirmedSelection(snapRect, in: targetPanel)
+                }
+            } else {
+                performCopyAndFinish()
+            }
+
+        case let .save(quickSave):
+            if phase == .selecting {
+                let targetPanel = activePanel() ?? panel
+                axQueryTask?.cancel()
+                confirmInitialSelection(
+                    resolvedSnapViewRect(in: targetPanel),
+                    in: targetPanel,
+                    allowAutoFastRedaction: false
+                )
             }
             performSave(quickSave: quickSave)
-            return true
-        }
 
-        // ⌘Z / ⇧⌘Z：撤销与重做
-        if flags == .command, event.keyCode == 0x06 {
-            if phase != .selecting {
-                performUndo()
-                return true
-            }
-        }
-        if flags == [.command, .shift], event.keyCode == 0x06 {
-            if phase != .selecting {
-                performRedo()
-                return true
-            }
-        }
+        case .selectFullScreen:
+            let targetPanel = activePanel() ?? panel
+            axQueryTask?.cancel()
+            handleConfirmedSelection(targetPanel.overlayView.bounds, in: targetPanel)
 
-        // C 键（选区前或拖拽中）：复制当前放大镜像素颜色值
-        if flags.isEmpty, event.keyCode == 0x08, phase == .selecting {
+        case .undo:
+            performUndo()
+
+        case .redo:
+            performRedo()
+
+        case .copyPixelColor:
             let copied = panel.overlayView.magnifierView.copyCurrentColorToPasteboard()
             panel.overlayView.magnifierView.shortcutHint = "已复制 \(copied)"
             BlinkLog.ui.info("copied pixel color \(copied) to pasteboard")
-            return true
-        }
 
-        // 选区存在且有选中标注时，Delete/Backspace 交由 CanvasView 删除选中标注
-        if phase != .selecting,
-           (event.keyCode == 0x33 || event.keyCode == 0x75),
-           canvasView?.selectedAnnotationID != nil
-        {
+        case .deleteSelectedAnnotation:
             canvasView?.deleteSelectedAnnotation()
             syncUndoRedoState()
-            return true
-        }
 
-        // 方向键：在调整态下按 1px（按住 Shift 为 10px）微调选区
-        if phase == .adjusting,
-           let document,
-           let activePanel = activePanel()
+        case let .nudgeSelection(dx, dy):
+            guard let document, let activePanel = activePanel() else { return }
+            nudgeSelection(
+                byPixelDelta: CGPoint(x: CGFloat(dx), y: CGFloat(dy)),
+                document: document,
+                in: activePanel
+            )
+
+        case let .toggleTool(shortcutTool):
+            ensureSelectionLocked(in: panel, allowAutoFastRedaction: true)
+            let nextTool: CanvasTool?
+            if shortcutTool == .redactionBrush {
+                nextTool = (activeTool?.isRedactionTool == true) ? nil : toolbarPanel.activeRedactionTool
+            } else {
+                let target = Self.canvasTool(for: shortcutTool, fallbackRedaction: toolbarPanel.activeRedactionTool)
+                nextTool = (activeTool == target) ? nil : target
+            }
+            setActiveTool(nextTool)
+
+        case .activateOrCycleRedactionBrush:
+            ensureSelectionLocked(in: panel, allowAutoFastRedaction: true)
+            if activeTool?.isRedactionTool == true {
+                let nextTool = toolbarPanel.cycleRedactionStyle()
+                setActiveTool(nextTool)
+                let styleName = nextTool.redactionStyle?.localizedDisplayName ?? "马赛克"
+                toolbarPanel.showStatus(
+                    "打码笔：\(styleName)",
+                    isProgress: false,
+                    tone: .neutral,
+                    autoDismissAfter: 1.4
+                )
+            } else {
+                setActiveTool(toolbarPanel.activeRedactionTool)
+            }
+
+        case .exitToolToSelect:
+            setActiveTool(nil)
+
+        case let .adjustStyleSize(increase):
+            guard let updated = toolbarPanel.adjustCurrentStyleSize(increase: increase) else { return }
+            canvasView?.currentStyle = updated
+            let isFontTool = (activeTool == .text || activeTool == .counter)
+            let message = isFontTool
+                ? "字号：\(Int(updated.fontSize.rounded())) px"
+                : "线宽：\(Int(updated.lineWidth.rounded())) px"
+            toolbarPanel.showStatus(message, isProgress: false, tone: .neutral, autoDismissAfter: 1.2)
+
+        case .runOCRCopy:
+            ensureSelectionLocked(in: panel, allowAutoFastRedaction: false)
+            performOCRCopy()
+
+        case .runAIRedaction:
+            ensureSelectionLocked(in: panel, allowAutoFastRedaction: false)
+            let activePreset = presetStore.presets.first { $0.id == selectedPresetID }
+            performAIRedaction(preset: activePreset, customDirective: nil)
+
+        case .openCustomDirective:
+            ensureSelectionLocked(in: panel, allowAutoFastRedaction: false)
+            toolbarPanel.presentCustomDirectivePopover()
+
+        case .toggleOriginalPreview:
+            toggleOriginalPreview()
+
+        case .pinSelection:
+            if phase == .selecting {
+                let targetPanel = activePanel() ?? panel
+                axQueryTask?.cancel()
+                performDirectPin(forViewRect: resolvedSnapViewRect(in: targetPanel), in: targetPanel)
+            } else {
+                performPin()
+            }
+
+        case .openAssistant:
+            if phase == .selecting {
+                let targetPanel = activePanel() ?? panel
+                axQueryTask?.cancel()
+                performDirectOpenAssistant(forViewRect: resolvedSnapViewRect(in: targetPanel), in: targetPanel)
+            } else {
+                performOpenAssistant()
+            }
+        }
+    }
+
+    private func ensureSelectionLocked(in panel: OverlayPanel, allowAutoFastRedaction: Bool) {
+        guard phase == .selecting else { return }
+        let targetPanel = activePanel() ?? panel
+        axQueryTask?.cancel()
+        confirmInitialSelection(
+            resolvedSnapViewRect(in: targetPanel),
+            in: targetPanel,
+            allowAutoFastRedaction: allowAutoFastRedaction
+        )
+    }
+
+    private func toggleOriginalPreview() {
+        guard let canvasView, let document else { return }
+        if !canvasView.previewsOriginalWithoutRedactions,
+           !document.redactions.contains(where: \.isEnabled)
         {
-            let step: CGFloat = flags.contains(.shift) ? 10 : 1
-            var dx: CGFloat = 0
-            var dy: CGFloat = 0
-            switch event.keyCode {
-            case 0x7B: dx = -step // Left
-            case 0x7C: dx = step // Right
-            case 0x7D: dy = step // Down (PixelRect Y 向下)
-            case 0x7E: dy = -step // Up
-            default: break
-            }
-            if dx != 0 || dy != 0 {
-                nudgeSelection(byPixelDelta: CGPoint(x: dx, y: dy), document: document, in: activePanel)
-                return true
-            }
+            toolbarPanel.showStatus("当前无已启用打码", isProgress: false, tone: .neutral, autoDismissAfter: 1.8)
+            return
         }
+        canvasView.previewsOriginalWithoutRedactions.toggle()
+        if canvasView.previewsOriginalWithoutRedactions {
+            toolbarPanel.showStatus(
+                "原图对比中（按 H 恢复，导出仍保留打码）",
+                isProgress: false,
+                tone: .neutral,
+                autoDismissAfter: nil
+            )
+        } else {
+            toolbarPanel.showStatus("已恢复打码预览", isProgress: false, tone: .neutral, autoDismissAfter: 1.6)
+        }
+    }
 
-        return false
+    private static func shortcutModifiers(from flags: NSEvent.ModifierFlags) -> OverlayShortcutModifiers {
+        var result: OverlayShortcutModifiers = []
+        if flags.contains(.command) { result.insert(.command) }
+        if flags.contains(.shift) { result.insert(.shift) }
+        if flags.contains(.option) { result.insert(.option) }
+        if flags.contains(.control) { result.insert(.control) }
+        return result
+    }
+
+    private static func canvasTool(
+        for shortcutTool: OverlayShortcutTool,
+        fallbackRedaction: CanvasTool
+    ) -> CanvasTool {
+        switch shortcutTool {
+        case .rect: .rect
+        case .ellipse: .ellipse
+        case .arrow: .arrow
+        case .pen: .pen
+        case .redactionBrush: fallbackRedaction
+        case .text: .text
+        case .counter: .counter
+        }
     }
 
     private func nudgeSelection(byPixelDelta delta: CGPoint, document: CaptureDocument, in panel: OverlayPanel) {
@@ -892,6 +1108,15 @@ public final class OverlayController {
     }
 
     private func handleSecondaryCancel(in panel: OverlayPanel) {
+        if isRunningDirectAction {
+            ocrCopyTask?.cancel()
+            ocrCopyTask = nil
+            isRunningDirectAction = false
+            dismiss()
+            onCancelled?()
+            return
+        }
+
         switch phase {
         case .annotating:
             // 先提交或取消内联文字，再退出当前绘制工具返回默认智能选择/选区调整态。
@@ -942,6 +1167,16 @@ public final class OverlayController {
 
         toolbarPanel.onAIRedact = { [weak self] preset, directive in
             self?.performAIRedaction(preset: preset, customDirective: directive)
+        }
+
+        toolbarPanel.onDirectivePopoverClosed = { [weak self] in
+            guard let self, !self.isDismissed, let activePanel = self.activePanel() else { return }
+            activePanel.makeKeyAndOrderFront(nil)
+            if self.phase == .annotating, let canvasView = self.canvasView {
+                activePanel.makeFirstResponder(canvasView)
+            } else {
+                activePanel.makeFirstResponder(activePanel.overlayView)
+            }
         }
 
         toolbarPanel.onPin = { [weak self] in
@@ -1158,6 +1393,9 @@ public final class OverlayController {
     private func performAIRedaction(preset: PromptPreset?, customDirective: String?) {
         guard let document else { return }
         redactionTask?.cancel()
+        if canvasView?.previewsOriginalWithoutRedactions == true {
+            canvasView?.previewsOriginalWithoutRedactions = false
+        }
         let trimmedDirective = customDirective?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedDirective = (trimmedDirective?.isEmpty == false) ? trimmedDirective : nil
         lastCustomDirective = normalizedDirective
@@ -1370,6 +1608,139 @@ public final class OverlayController {
     }
 
     // MARK: - 导出与转场动作
+
+    /// 直达 OCR 模式：锁定选区后静默执行 Vision OCR，识别成功后复制文本并立即关闭遮罩；未识别到文字则允许重新框选。
+    private func performDirectOCR(forViewRect rawViewRect: CGRect, in panel: OverlayPanel) {
+        let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
+        guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
+
+        axQueryTask?.cancel()
+        ocrCopyTask?.cancel()
+        isRunningDirectAction = true
+
+        let alignedViewRect = panel.overlayView.viewRect(from: pixelRect)
+        panel.overlayView.renderSelectionState(
+            selectionViewRect: alignedViewRect,
+            showsHandles: false,
+            magnifierCursorPoint: nil
+        )
+        for other in orderedPanels where other !== panel {
+            other.overlayView.renderInactiveDimState()
+        }
+
+        let screenFrame = panel.overlayView.frameData.geometry.appKitFrame.rect
+        toolbarPanel.showStatus(
+            "正在识别文字…",
+            isProgress: true,
+            tone: .neutral,
+            autoDismissAfter: nil,
+            in: screenFrame
+        )
+
+        let image = panel.overlayView.frameData.image
+        let pipeline = redactionPipeline
+
+        ocrCopyTask = Task { [weak self, weak panel] in
+            guard let self else { return }
+            do {
+                let plainText: String
+                if let defaultPipeline = pipeline as? DefaultRedactionPipeline {
+                    plainText = try await defaultPipeline.recognizePlainText(in: image, cropRect: pixelRect)
+                } else {
+                    plainText = try await VisionOCRService().recognizePlainText(
+                        in: image,
+                        cropRect: pixelRect,
+                        languages: ["zh-Hans", "zh-Hant", "en-US"]
+                    )
+                }
+                guard !Task.isCancelled, !self.isDismissed else { return }
+
+                self.isRunningDirectAction = false
+                let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    if let panel {
+                        let mouseAppKit = NSEvent.mouseLocation
+                        let windowPt = panel.convertPoint(fromScreen: mouseAppKit)
+                        let localPt = panel.overlayView.convert(windowPt, from: nil)
+                        self.handleMouseMoved(in: panel, viewPoint: localPt)
+                    }
+                    self.toolbarPanel.showStatus(
+                        "未识别到文字，请重新框选（Esc 退出）",
+                        isProgress: false,
+                        tone: .neutral,
+                        autoDismissAfter: 2.6,
+                        in: screenFrame
+                    )
+                } else {
+                    BlinkExportHelper.copyTextToPasteboard(plainText)
+                    BlinkLog.ui.info("direct ocr copied plain text (\(trimmed.count) chars)")
+                    self.dismiss()
+                    self.onDirectOCRCompleted?(plainText, screenFrame)
+                }
+            } catch is CancellationError {
+                self.isRunningDirectAction = false
+                return
+            } catch {
+                guard !self.isDismissed else { return }
+                self.isRunningDirectAction = false
+                BlinkLog.ui.error("direct ocr failed: \(error.localizedDescription)")
+                if let panel {
+                    let mouseAppKit = NSEvent.mouseLocation
+                    let windowPt = panel.convertPoint(fromScreen: mouseAppKit)
+                    let localPt = panel.overlayView.convert(windowPt, from: nil)
+                    self.handleMouseMoved(in: panel, viewPoint: localPt)
+                }
+                self.toolbarPanel.showStatus(
+                    "文字识别失败，请重试",
+                    isProgress: false,
+                    tone: .warning,
+                    autoDismissAfter: 3.0,
+                    in: screenFrame
+                )
+            }
+        }
+    }
+
+    /// 选区前直接贴图：免弹窗与工具栏闪烁，直接创建文档并打开置顶贴图窗口。
+    private func performDirectPin(forViewRect rawViewRect: CGRect, in panel: OverlayPanel) {
+        let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
+        guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
+        let doc = CaptureDocument(frame: panel.overlayView.frameData, cropRect: pixelRect)
+        dismiss()
+        onPinRequested?(doc)
+    }
+
+    /// 选区前直接快速保存：保存到默认目录并退出，结果交由外层弹出轻量确认 HUD。
+    private func performDirectQuickSave(forViewRect rawViewRect: CGRect, in panel: OverlayPanel) {
+        let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
+        guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
+        let doc = CaptureDocument(frame: panel.overlayView.frameData, cropRect: pixelRect)
+        let screenFrame = panel.overlayView.frameData.geometry.appKitFrame.rect
+        let outcome = BlinkExportHelper.quickSave(
+            document: doc,
+            exporter: exporter,
+            settings: settingsStore.settings
+        )
+        switch outcome {
+        case .saved, .fallbackToPasteboard:
+            dismiss()
+            onDirectQuickSaveCompleted?(doc, outcome, screenFrame)
+        case let .failed(reason):
+            toolbarPanel.showStatus(reason, isProgress: false, tone: .warning, autoDismissAfter: 3.2, in: screenFrame)
+        case .cancelled:
+            break
+        }
+    }
+
+    /// 选区前直接进入辅助编辑工作台。
+    private func performDirectOpenAssistant(forViewRect rawViewRect: CGRect, in panel: OverlayPanel) {
+        let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
+        guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
+        let doc = CaptureDocument(frame: panel.overlayView.frameData, cropRect: pixelRect)
+        let payload = AssistantHandoffPayload(document: doc)
+        dismiss()
+        onOpenAssistantRequested?(payload)
+    }
 
     /// 选区前按下回车或 ⌘C 时，直接对当前自动吸附的窗口/AX 元素（或当前屏幕）执行截图复制并退出。
     private func performDirectSnapCopyAndFinish(in panel: OverlayPanel) {

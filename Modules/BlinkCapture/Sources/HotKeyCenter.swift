@@ -58,15 +58,28 @@ public final class HotKeyCenter: HotKeyRegistering {
             throw error
         }
 
-        // 先卸载当前动作旧的快捷键，再检测是否与其他已注册动作冲突。
-        unregisterKeepingHandler(action: action)
-
+        // 先检测是否与其他已注册动作冲突，避免在冲突时误卸载当前动作原本生效的快捷键。
         if let conflictingAction = registrations.first(where: { $0.key != action && $0.value.descriptor == descriptor })?.key {
             let error = HotKeyError.conflict(existingAction: conflictingAction)
             registrationErrors[action] = error
             BlinkLog.capture.warning("hotkey conflict for action \(action.rawValue): already bound to \(conflictingAction.rawValue)")
             throw error
         }
+
+        // 若目标组合键与当前已注册完全一致，直接刷新回调并清除旧错误。
+        if let existing = registrations[action], existing.descriptor == descriptor {
+            registrations[action] = Registration(
+                id: existing.id,
+                ref: existing.ref,
+                descriptor: descriptor,
+                handler: handler
+            )
+            registrationErrors.removeValue(forKey: action)
+            return
+        }
+
+        let previousDescriptor = registrations[action]?.descriptor
+        unregisterKeepingHandler(action: action)
 
         let id = nextID
         nextID &+= 1
@@ -82,6 +95,10 @@ public final class HotKeyCenter: HotKeyRegistering {
             &hotKeyRef
         )
         guard status == noErr, let hotKeyRef else {
+            // 新热键注册失败时尝试恢复旧热键，避免界面仍显示旧键却实际失效。
+            if let previousDescriptor {
+                restorePreviousHotKey(action: action, descriptor: previousDescriptor, handler: handler)
+            }
             let error = HotKeyError.registerFailed(status)
             registrationErrors[action] = error
             BlinkLog.capture.error("failed to register hotkey \(descriptor.displayString) for \(action.rawValue): status \(status)")
@@ -98,8 +115,21 @@ public final class HotKeyCenter: HotKeyRegistering {
         registrationErrors.removeValue(forKey: action)
     }
 
-    /// 运行时重绑已有动作的快捷键，沿用之前注册的处理回调。
-    public func rebind(action: HotKeyAction, to descriptor: HotKeyDescriptor) throws {
+    /// 仅注册动作回调而不立即绑定热键，供默认未启用的全局动作随时录制启用。
+    public func setHandler(
+        for action: HotKeyAction,
+        handler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        handlersByAction[action] = handler
+    }
+
+    /// 运行时重绑或清空（传 `nil` 停用）已有动作的快捷键，沿用之前注册的处理回调。
+    public func rebind(action: HotKeyAction, to descriptor: HotKeyDescriptor?) throws {
+        guard let descriptor else {
+            unregisterKeepingHandler(action: action)
+            registrationErrors.removeValue(forKey: action)
+            return
+        }
         guard let handler = handlersByAction[action] ?? registrations[action]?.handler else {
             let error = HotKeyError.handlerNotFound(action)
             registrationErrors[action] = error
@@ -141,6 +171,33 @@ public final class HotKeyCenter: HotKeyRegistering {
         guard let existing = registrations.removeValue(forKey: action) else { return }
         actionByID.removeValue(forKey: existing.id)
         UnregisterEventHotKey(existing.ref)
+    }
+
+    private func restorePreviousHotKey(
+        action: HotKeyAction,
+        descriptor: HotKeyDescriptor,
+        handler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        let id = nextID
+        nextID &+= 1
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
+        var hotKeyRef: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            descriptor.keyCode,
+            descriptor.modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+        guard status == noErr, let hotKeyRef else { return }
+        registrations[action] = Registration(
+            id: id,
+            ref: hotKeyRef,
+            descriptor: descriptor,
+            handler: handler
+        )
+        actionByID[id] = action
     }
 
     private func installEventHandlerIfNeeded() throws {

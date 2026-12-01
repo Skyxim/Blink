@@ -5,7 +5,7 @@ import QuartzCore
 
 /// 定格选区下方吸附的纯 AppKit 原生 Liquid Glass 悬浮工具栏（独立子 `NSPanel`，避免与遮罩事件冲突）。
 @MainActor
-public final class FloatingToolbarPanel: NSPanel {
+public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
     // MARK: - 状态提示语义
 
     /// 轻量 Toast 状态胶囊的视觉语义（决定前置图标与配色）。
@@ -24,6 +24,7 @@ public final class FloatingToolbarPanel: NSPanel {
     public var onOCRCopy: (() -> Void)?
     public var onAIRedact: ((PromptPreset?, String?) -> Void)?
     public var onSelectPreset: ((UUID) -> Void)?
+    public var onDirectivePopoverClosed: (() -> Void)?
     public var onPin: (() -> Void)?
     public var onOpenAssistant: (() -> Void)?
     /// 参数 `quickSave` 为 `true` 时直接保存到默认目录，否则弹出 `NSSavePanel`。
@@ -172,6 +173,67 @@ public final class FloatingToolbarPanel: NSPanel {
         updateSecondarySelectionVisuals()
     }
 
+    /// 顺次切换三合一打码笔样式（马赛克 → 高斯模糊 → 纯色块），并同步主按钮图标与二级胶囊。
+    @discardableResult
+    public func cycleRedactionStyle() -> CanvasTool {
+        let cycle: [CanvasTool] = [.mosaic, .blur, .solidRedact]
+        let nextTool: CanvasTool
+        if let currentIndex = cycle.firstIndex(of: activeRedactionTool) {
+            nextTool = cycle[(currentIndex + 1) % cycle.count]
+        } else {
+            nextTool = .mosaic
+        }
+        activeRedactionTool = nextTool
+        selectedTool = nextTool
+        syncRedactionBrushSymbol()
+        for (candidate, button) in toolButtons {
+            button.isToggledOn = (candidate == nextTool)
+        }
+        redactionBrushButton.isToggledOn = true
+        rebuildSecondaryBar()
+        relayoutPanel()
+        return nextTool
+    }
+
+    /// 按当前激活工具分四档调节线宽（几何/画笔）或字号（文字/序号），并返回更新后的样式。
+    public func adjustCurrentStyleSize(increase: Bool) -> AnnotationStyle? {
+        guard let tool = selectedTool, !tool.isRedactionTool else { return nil }
+        let isFontTool = (tool == .text || tool == .counter)
+        if isFontTool {
+            let options: [CGFloat] = [16, 24, 34, 46]
+            let currentIdx = Self.nearestIndex(for: currentStyle.fontSize, in: options)
+            let nextIdx = min(max(currentIdx + (increase ? 1 : -1), 0), options.count - 1)
+            guard nextIdx != currentIdx else { return nil }
+            currentStyle.fontSize = options[nextIdx]
+        } else {
+            let options: [CGFloat] = [2, 4, 7, 11]
+            let currentIdx = Self.nearestIndex(for: currentStyle.lineWidth, in: options)
+            let nextIdx = min(max(currentIdx + (increase ? 1 : -1), 0), options.count - 1)
+            guard nextIdx != currentIdx else { return nil }
+            currentStyle.lineWidth = options[nextIdx]
+        }
+        updateSecondarySelectionVisuals()
+        return currentStyle
+    }
+
+    /// 快捷键直接打开临时 AI 打码指令输入浮层。
+    public func presentCustomDirectivePopover() {
+        handleOpenCustomDirectivePopover()
+    }
+
+    private static func nearestIndex(for value: CGFloat, in options: [CGFloat]) -> Int {
+        var bestIndex = 0
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (index, candidate) in options.enumerated() {
+            let distance = abs(candidate - value)
+            if distance < bestDistance {
+                bestDistance = distance
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
     public func updateUndoRedoState(canUndo: Bool, canRedo: Bool) {
         undoButton.isEnabled = canUndo
         redoButton.isEnabled = canRedo
@@ -191,8 +253,12 @@ public final class FloatingToolbarPanel: NSPanel {
         _ message: String,
         isProgress: Bool = false,
         tone: StatusTone = .neutral,
-        autoDismissAfter seconds: TimeInterval? = 2.8
+        autoDismissAfter seconds: TimeInterval? = 2.8,
+        in screenAppKitFrame: NSRect? = nil
     ) {
+        if let screenAppKitFrame {
+            lastAnchorScreenFrame = screenAppKitFrame
+        }
         statusDismissWorkItem?.cancel()
         statusDismissWorkItem = nil
         statusAnimationGeneration &+= 1
@@ -345,10 +411,10 @@ public final class FloatingToolbarPanel: NSPanel {
 
         // 1. 几何与手绘（4）
         let geometrySpecs: [(CanvasTool, String, String)] = [
-            (.rect, "rectangle", "矩形标注"),
-            (.ellipse, "circle", "椭圆标注"),
-            (.arrow, "arrow.up.right", "箭头标注"),
-            (.pen, "scribble.variable", "自由画笔"),
+            (.rect, "rectangle", "矩形标注 (1)"),
+            (.ellipse, "circle", "椭圆标注 (2)"),
+            (.arrow, "arrow.up.right", "箭头标注 (3)"),
+            (.pen, "scribble.variable", "自由画笔 (4)"),
         ]
         for (tool, symbol, tip) in geometrySpecs {
             let button = makeToolButton(tool: tool, symbol: symbol, tooltip: tip)
@@ -360,7 +426,7 @@ public final class FloatingToolbarPanel: NSPanel {
         // 2. 打码与文字（3）：三合一打码笔 + 文字 + 序号
         redactionBrushButton = ToolbarIconButton(
             symbolName: Self.symbolName(for: activeRedactionTool),
-            tooltip: "手动打码（在下方切换马赛克/模糊/纯色）"
+            tooltip: "手动打码笔 (5 / M，激活后再按 M 切换马赛克/模糊/纯色)"
         ) { [weak self] in
             guard let self else { return }
             let nextTool: CanvasTool? = (self.selectedTool?.isRedactionTool == true) ? nil : self.activeRedactionTool
@@ -369,8 +435,8 @@ public final class FloatingToolbarPanel: NSPanel {
         }
         mainStack.addArrangedSubview(redactionBrushButton)
 
-        let textButton = makeToolButton(tool: .text, symbol: "textformat", tooltip: "文字标注")
-        let counterButton = makeToolButton(tool: .counter, symbol: "1.circle", tooltip: "递增序号标注")
+        let textButton = makeToolButton(tool: .text, symbol: "textformat", tooltip: "文字标注 (6)")
+        let counterButton = makeToolButton(tool: .counter, symbol: "1.circle", tooltip: "递增序号标注 (7)")
         mainStack.addArrangedSubview(textButton)
         mainStack.addArrangedSubview(counterButton)
 
@@ -391,7 +457,7 @@ public final class FloatingToolbarPanel: NSPanel {
         mainStack.addArrangedSubview(makeSeparator(containerWidth: 11, lineHeight: 16))
 
         // 4. 智能能力（2）：OCR + AI 打码组合微胶囊
-        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "一键识别并复制文字") { [weak self] in
+        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "一键识别并复制文字 (O)") { [weak self] in
             self?.onOCRCopy?()
         }
         mainStack.addArrangedSubview(ocrButton)
@@ -411,10 +477,10 @@ public final class FloatingToolbarPanel: NSPanel {
         mainStack.addArrangedSubview(makeSeparator(containerWidth: 11, lineHeight: 16))
 
         // 5. 工作流转（2）
-        let pinButton = ToolbarIconButton(symbolName: "pin", tooltip: "贴图置顶") { [weak self] in
+        let pinButton = ToolbarIconButton(symbolName: "pin", tooltip: "贴图置顶 (P)") { [weak self] in
             self?.onPin?()
         }
-        let assistantButton = ToolbarIconButton(symbolName: "sidebar.right", tooltip: "在辅助工作台中精细编辑") { [weak self] in
+        let assistantButton = ToolbarIconButton(symbolName: "sidebar.right", tooltip: "在辅助工作台中精细编辑 (E)") { [weak self] in
             self?.onOpenAssistant?()
         }
         mainStack.addArrangedSubview(pinButton)
@@ -817,15 +883,28 @@ public final class FloatingToolbarPanel: NSPanel {
 
         let popover = NSPopover()
         popover.behavior = .transient
-        let controller = QuickDirectiveViewController { [weak self, weak popover] directive in
-            popover?.close()
-            guard let self else { return }
-            let preset = self.presets.first { $0.id == self.selectedPresetID }
-            self.onAIRedact?(preset, directive)
-        }
+        popover.delegate = self
+        let controller = QuickDirectiveViewController(
+            onSubmit: { [weak self, weak popover] directive in
+                popover?.close()
+                guard let self else { return }
+                let preset = self.presets.first { $0.id == self.selectedPresetID }
+                self.onAIRedact?(preset, directive)
+            },
+            onCancel: { [weak popover] in
+                popover?.close()
+            }
+        )
         popover.contentViewController = controller
         popover.show(relativeTo: aiSplitPill.bounds, of: aiSplitPill, preferredEdge: .minY)
         directivePopover = popover
+    }
+
+    public func popoverDidClose(_ notification: Notification) {
+        if let closed = notification.object as? NSPopover, closed === directivePopover {
+            directivePopover = nil
+        }
+        onDirectivePopoverClosed?()
     }
 
     // MARK: - 自适应布局与位置计算
@@ -932,9 +1011,11 @@ private final class DynamicDividerView: NSView {
 private final class QuickDirectiveViewController: NSViewController, NSTextFieldDelegate {
     private let textField = NSTextField()
     private let onSubmit: (String) -> Void
+    private let onCancel: () -> Void
 
-    init(onSubmit: @escaping (String) -> Void) {
+    init(onSubmit: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
         self.onSubmit = onSubmit
+        self.onCancel = onCancel
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -1009,6 +1090,7 @@ private final class QuickDirectiveViewController: NSViewController, NSTextFieldD
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        view.window?.makeKey()
         view.window?.makeFirstResponder(textField)
     }
 
@@ -1021,6 +1103,10 @@ private final class QuickDirectiveViewController: NSViewController, NSTextFieldD
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             handleSubmit()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            onCancel()
             return true
         }
         return false
@@ -1201,14 +1287,14 @@ private final class AISplitPillView: NSView {
             symbolName: "wand.and.sparkles",
             pointSize: 13,
             weight: .medium,
-            tooltip: "一键 AI 深度打码（自动复用已识别文字）",
+            tooltip: "一键 AI 深度打码 (D)",
             onClick: onPrimaryClick
         )
         self.menuButton = SplitSegmentButton(
             symbolName: "chevron.down",
             pointSize: 9,
             weight: .bold,
-            tooltip: "切换预设或输入临时指令",
+            tooltip: "切换预设或输入临时指令 (⌘K)",
             onClick: onMenuClick
         )
         super.init(frame: .zero)

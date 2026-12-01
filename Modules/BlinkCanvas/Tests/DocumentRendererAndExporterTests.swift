@@ -418,4 +418,31 @@ struct DocumentRendererAndExporterTests {
         let blurAfterCommittedRedaction = renderer.renderDraftRedactionPreview(document: doc, style: .gaussianBlur)
         #expect(blurAfterCommittedRedaction !== blurAfterFullInvalidate)
     }
+
+    @Test("renderFullImage(includeRedactions: false) 仅跳过预览打码，不影响导出扁平化隐私保护")
+    func originalPreviewBypassesRedactionsWithoutAffectingExport() {
+        let frame = makeStripedTestFrame(width: 200, height: 160)
+        let doc = CaptureDocument(frame: frame)
+        let redactRect = PixelRect(x: 40, y: 40, width: 50, height: 40)
+        doc.apply(.addRedaction(RedactionItem(regions: [redactRect], style: .solidBlock)))
+
+        let renderer = DocumentRenderer()
+
+        // 1. 原图对比预览应完整还原底图条纹像素
+        let originalPreview = renderer.renderFullImage(document: doc, includeRedactions: false)
+        let previewBuffer = extractPixels(from: originalPreview)
+        for x in 45..<80 {
+            let actual = samplePixel(previewBuffer, x: x, y: 60)
+            #expect(actual == expectedStripeColor(globalX: x))
+        }
+
+        // 2. 导出图像必须始终包含打码遮蔽，严禁受预览开关影响
+        let exported = renderer.renderExportImage(document: doc)
+        let exportBuffer = extractPixels(from: exported)
+        for x in 45..<80 {
+            let p = samplePixel(exportBuffer, x: x, y: 60)
+            #expect(p.a == 255)
+            #expect(p.r < 35 && p.g < 35 && p.b < 35)
+        }
+    }
 }

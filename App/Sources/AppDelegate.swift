@@ -14,8 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hasLastDocument: { [weak self] in
                 self?.root.lastDocument != nil
             },
-            onCapture: { [weak self] in
-                self?.root.captureSession.triggerCapture()
+            onCapture: { [weak self] mode in
+                self?.root.captureSession.triggerCapture(mode: mode)
+            },
+            onCaptureFullscreen: { [weak self] in
+                self?.root.captureSession.triggerFullscreenCopy()
             },
             onPinClipboard: { [weak self] in
                 self?.root.openPinFromClipboard()
@@ -68,26 +71,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func registerHotKeys() {
         let settings = root.settingsStore.settings
 
-        do {
-            try root.hotKeyCenter.register(
-                action: .capture,
-                descriptor: settings.captureHotKey
-            ) { [weak self] in
-                self?.root.captureSession.triggerCapture()
-            }
-        } catch {
-            BlinkLog.app.error("failed to register capture hotkey: \(error.localizedDescription)")
-        }
+        let handlers: [(HotKeyAction, @MainActor @Sendable () -> Void)] = [
+            (.capture, { [weak self] in self?.root.captureSession.triggerCapture(mode: .standard) }),
+            (.captureOCR, { [weak self] in self?.root.captureSession.triggerCapture(mode: .ocr) }),
+            (.pinClipboard, { [weak self] in self?.root.openPinFromClipboard() }),
+            (.capturePin, { [weak self] in self?.root.captureSession.triggerCapture(mode: .pin) }),
+            (.captureAIRedact, { [weak self] in self?.root.captureSession.triggerCapture(mode: .aiRedact) }),
+            (.captureQuickSave, { [weak self] in self?.root.captureSession.triggerCapture(mode: .quickSave) }),
+            (.captureAssistant, { [weak self] in self?.root.captureSession.triggerCapture(mode: .assistant) }),
+            (.captureFullscreen, { [weak self] in self?.root.captureSession.triggerFullscreenCopy() }),
+        ]
 
-        do {
-            try root.hotKeyCenter.register(
-                action: .pinClipboard,
-                descriptor: settings.pinHotKey
-            ) { [weak self] in
-                self?.root.openPinFromClipboard()
+        for (action, handler) in handlers {
+            root.hotKeyCenter.setHandler(for: action, handler: handler)
+            guard let descriptor = settings.hotKey(for: action) else { continue }
+            do {
+                try root.hotKeyCenter.register(action: action, descriptor: descriptor, handler: handler)
+            } catch {
+                BlinkLog.app.error("failed to register hotkey \(action.rawValue): \(error.localizedDescription)")
             }
-        } catch {
-            BlinkLog.app.error("failed to register pin clipboard hotkey: \(error.localizedDescription)")
         }
     }
 

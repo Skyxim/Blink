@@ -135,19 +135,18 @@ final class CompositionRoot {
         lastDocument = document
     }
 
-    /// 尝试重绑全局快捷键并在成功时持久化至设置存储。
-    func rebindHotKey(action: HotKeyAction, to descriptor: HotKeyDescriptor) -> (any Error)? {
+    /// 尝试重绑或清空（传 `nil` 停用）全局快捷键并在成功时持久化至设置存储。
+    func rebindHotKey(action: HotKeyAction, to descriptor: HotKeyDescriptor?) -> (any Error)? {
         do {
             try hotKeyCenter.rebind(action: action, to: descriptor)
             settingsStore.update { settings in
-                switch action {
-                case .capture:
-                    settings.captureHotKey = descriptor
-                case .pinClipboard:
-                    settings.pinHotKey = descriptor
-                }
+                settings.setHotKey(descriptor, for: action)
             }
-            BlinkLog.app.info("rebound hotkey \(action.rawValue) to \(descriptor.displayString)")
+            if let descriptor {
+                BlinkLog.app.info("rebound hotkey \(action.rawValue) to \(descriptor.displayString)")
+            } else {
+                BlinkLog.app.info("disabled hotkey \(action.rawValue)")
+            }
             return nil
         } catch {
             BlinkLog.app.error("failed to rebind hotkey \(action.rawValue): \(error.localizedDescription)")

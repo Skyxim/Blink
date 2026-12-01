@@ -55,6 +55,14 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
+    /// 是否临时隐藏打码效果以对比原图（仅影响屏幕预览，不改动文档数据与导出结果）。
+    public var previewsOriginalWithoutRedactions: Bool = false {
+        didSet {
+            guard oldValue != previewsOriginalWithoutRedactions else { return }
+            needsDisplay = true
+        }
+    }
+
     /// 辅助窗口下的附加缩放倍率（`1.0` 表示完整适配当前视图）。
     public var zoomScale: CGFloat = 1.0 {
         didSet {
@@ -280,8 +288,11 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
         let sourceRect = displayedPixelRect
         guard !displayRect.isEmpty, !sourceRect.isEmpty else { return }
 
-        // 1. 绘制经过打码与矢量标注合成的文档图像。
-        let fullImage = renderer.renderFullImage(document: document)
+        // 1. 绘制经过打码（或原图对比模式）与矢量标注合成的文档图像。
+        let fullImage = renderer.renderFullImage(
+            document: document,
+            includeRedactions: !previewsOriginalWithoutRedactions
+        )
         let imageToDraw: CGImage
         if displayCropOnly, let cropped = fullImage.cropping(to: sourceRect.integral) {
             imageToDraw = cropped

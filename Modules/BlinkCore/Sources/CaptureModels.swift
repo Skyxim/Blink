@@ -57,3 +57,19 @@ public enum PermissionStatus: Sendable, Equatable {
     case authorized
     case denied
 }
+
+/// 截屏会话的直达触发模式。
+public enum CaptureMode: String, Sendable, Hashable, CaseIterable, Codable {
+    /// 标准截屏：选区后显示完整标注与打码悬浮工具栏。
+    case standard
+    /// 直接 OCR 识别：框选或确认吸附目标后立即提取纯文本复制到剪贴板并退出。
+    case ocr
+    /// 直接贴图：框选或确认吸附目标后直接创建置顶贴图窗口。
+    case pin
+    /// 直接 AI 隐私打码：框选或确认吸附目标后立即运行完整 AI 语义打码并停留遮罩确认。
+    case aiRedact
+    /// 直接快速保存：框选或确认吸附目标后直接保存到默认保存目录并退出。
+    case quickSave
+    /// 直接进入辅助工作台：框选或确认吸附目标后直接打开辅助精细编辑窗口。
+    case assistant
+}

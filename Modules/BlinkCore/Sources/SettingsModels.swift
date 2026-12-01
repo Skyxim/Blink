@@ -501,8 +501,14 @@ public struct CustomTextRule: Sendable, Identifiable, Hashable, Codable {
 
 /// 应用全局偏好设置模型。
 public struct AppSettings: Sendable, Codable, Equatable {
-    public var captureHotKey: HotKeyDescriptor
-    public var pinHotKey: HotKeyDescriptor
+    public var captureHotKey: HotKeyDescriptor?
+    public var captureOCRHotKey: HotKeyDescriptor?
+    public var pinHotKey: HotKeyDescriptor?
+    public var capturePinHotKey: HotKeyDescriptor?
+    public var captureAIRedactHotKey: HotKeyDescriptor?
+    public var captureQuickSaveHotKey: HotKeyDescriptor?
+    public var captureAssistantHotKey: HotKeyDescriptor?
+    public var captureFullscreenHotKey: HotKeyDescriptor?
     public var showsCursorInCapture: Bool
     public var defaultExportFormat: ExportImageFormat
     public var defaultSaveDirectoryPath: String
@@ -523,8 +529,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var unifyRedactionStyle: Bool
 
     public init(
-        captureHotKey: HotKeyDescriptor = .defaultCapture,
-        pinHotKey: HotKeyDescriptor = .defaultPin,
+        captureHotKey: HotKeyDescriptor? = .defaultCapture,
+        pinHotKey: HotKeyDescriptor? = .defaultPin,
         showsCursorInCapture: Bool = false,
         defaultExportFormat: ExportImageFormat = .png,
         defaultSaveDirectoryPath: String = AppSettings.resolvedDefaultSaveDirectoryPath(),
@@ -539,10 +545,22 @@ public struct AppSettings: Sendable, Codable, Equatable {
         embeddedModel: EmbeddedModelConfig = .default,
         autoFastRedactOnSelection: Bool = true,
         unifyRedactionStyle: Bool = true,
-        decisionsAPI: DecisionsAPIConfig = .default
+        decisionsAPI: DecisionsAPIConfig = .default,
+        captureOCRHotKey: HotKeyDescriptor? = .defaultCaptureOCR,
+        capturePinHotKey: HotKeyDescriptor? = nil,
+        captureAIRedactHotKey: HotKeyDescriptor? = nil,
+        captureQuickSaveHotKey: HotKeyDescriptor? = nil,
+        captureAssistantHotKey: HotKeyDescriptor? = nil,
+        captureFullscreenHotKey: HotKeyDescriptor? = nil
     ) {
         self.captureHotKey = captureHotKey
+        self.captureOCRHotKey = captureOCRHotKey
         self.pinHotKey = pinHotKey
+        self.capturePinHotKey = capturePinHotKey
+        self.captureAIRedactHotKey = captureAIRedactHotKey
+        self.captureQuickSaveHotKey = captureQuickSaveHotKey
+        self.captureAssistantHotKey = captureAssistantHotKey
+        self.captureFullscreenHotKey = captureFullscreenHotKey
         self.showsCursorInCapture = showsCursorInCapture
         self.defaultExportFormat = defaultExportFormat
         self.defaultSaveDirectoryPath = defaultSaveDirectoryPath
@@ -561,6 +579,34 @@ public struct AppSettings: Sendable, Codable, Equatable {
     }
 
     public static let `default` = AppSettings()
+
+    /// 按全局动作读取已配置的快捷键（`nil` 表示已停用或未绑定）。
+    public func hotKey(for action: HotKeyAction) -> HotKeyDescriptor? {
+        switch action {
+        case .capture: captureHotKey
+        case .captureOCR: captureOCRHotKey
+        case .pinClipboard: pinHotKey
+        case .capturePin: capturePinHotKey
+        case .captureAIRedact: captureAIRedactHotKey
+        case .captureQuickSave: captureQuickSaveHotKey
+        case .captureAssistant: captureAssistantHotKey
+        case .captureFullscreen: captureFullscreenHotKey
+        }
+    }
+
+    /// 按全局动作写入或清空（传 `nil` 停用）快捷键配置。
+    public mutating func setHotKey(_ descriptor: HotKeyDescriptor?, for action: HotKeyAction) {
+        switch action {
+        case .capture: captureHotKey = descriptor
+        case .captureOCR: captureOCRHotKey = descriptor
+        case .pinClipboard: pinHotKey = descriptor
+        case .capturePin: capturePinHotKey = descriptor
+        case .captureAIRedact: captureAIRedactHotKey = descriptor
+        case .captureQuickSave: captureQuickSaveHotKey = descriptor
+        case .captureAssistant: captureAssistantHotKey = descriptor
+        case .captureFullscreen: captureFullscreenHotKey = descriptor
+        }
+    }
 
     /// 默认保存目录 URL。
     public var defaultSaveDirectoryURL: URL {
@@ -581,7 +627,13 @@ public struct AppSettings: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case captureHotKey
+        case captureOCRHotKey
         case pinHotKey
+        case capturePinHotKey
+        case captureAIRedactHotKey
+        case captureQuickSaveHotKey
+        case captureAssistantHotKey
+        case captureFullscreenHotKey
         case showsCursorInCapture
         case defaultExportFormat
         case defaultSaveDirectoryPath
@@ -599,10 +651,27 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case unifyRedactionStyle
     }
 
+    private static func decodeHotKey(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys,
+        defaultValue: HotKeyDescriptor?
+    ) throws -> HotKeyDescriptor? {
+        if container.contains(key) {
+            return try container.decodeIfPresent(HotKeyDescriptor.self, forKey: key)
+        }
+        return defaultValue
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        captureHotKey = try container.decodeIfPresent(HotKeyDescriptor.self, forKey: .captureHotKey) ?? .defaultCapture
-        pinHotKey = try container.decodeIfPresent(HotKeyDescriptor.self, forKey: .pinHotKey) ?? .defaultPin
+        captureHotKey = try Self.decodeHotKey(from: container, forKey: .captureHotKey, defaultValue: .defaultCapture)
+        captureOCRHotKey = try Self.decodeHotKey(from: container, forKey: .captureOCRHotKey, defaultValue: .defaultCaptureOCR)
+        pinHotKey = try Self.decodeHotKey(from: container, forKey: .pinHotKey, defaultValue: .defaultPin)
+        capturePinHotKey = try Self.decodeHotKey(from: container, forKey: .capturePinHotKey, defaultValue: nil)
+        captureAIRedactHotKey = try Self.decodeHotKey(from: container, forKey: .captureAIRedactHotKey, defaultValue: nil)
+        captureQuickSaveHotKey = try Self.decodeHotKey(from: container, forKey: .captureQuickSaveHotKey, defaultValue: nil)
+        captureAssistantHotKey = try Self.decodeHotKey(from: container, forKey: .captureAssistantHotKey, defaultValue: nil)
+        captureFullscreenHotKey = try Self.decodeHotKey(from: container, forKey: .captureFullscreenHotKey, defaultValue: nil)
         showsCursorInCapture = try container.decodeIfPresent(Bool.self, forKey: .showsCursorInCapture) ?? false
         defaultExportFormat = try container.decodeIfPresent(ExportImageFormat.self, forKey: .defaultExportFormat) ?? .png
         defaultSaveDirectoryPath = try container.decodeIfPresent(String.self, forKey: .defaultSaveDirectoryPath)
@@ -619,5 +688,33 @@ public struct AppSettings: Sendable, Codable, Equatable {
         decisionsAPI = try container.decodeIfPresent(DecisionsAPIConfig.self, forKey: .decisionsAPI) ?? .default
         autoFastRedactOnSelection = try container.decodeIfPresent(Bool.self, forKey: .autoFastRedactOnSelection) ?? true
         unifyRedactionStyle = try container.decodeIfPresent(Bool.self, forKey: .unifyRedactionStyle) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        // 显式写入全部快捷键字段（含 null），区分「用户主动停用」与「旧版 JSON 缺少字段」。
+        try container.encode(captureHotKey, forKey: .captureHotKey)
+        try container.encode(captureOCRHotKey, forKey: .captureOCRHotKey)
+        try container.encode(pinHotKey, forKey: .pinHotKey)
+        try container.encode(capturePinHotKey, forKey: .capturePinHotKey)
+        try container.encode(captureAIRedactHotKey, forKey: .captureAIRedactHotKey)
+        try container.encode(captureQuickSaveHotKey, forKey: .captureQuickSaveHotKey)
+        try container.encode(captureAssistantHotKey, forKey: .captureAssistantHotKey)
+        try container.encode(captureFullscreenHotKey, forKey: .captureFullscreenHotKey)
+        try container.encode(showsCursorInCapture, forKey: .showsCursorInCapture)
+        try container.encode(defaultExportFormat, forKey: .defaultExportFormat)
+        try container.encode(defaultSaveDirectoryPath, forKey: .defaultSaveDirectoryPath)
+        try container.encode(defaultRedactionStyle, forKey: .defaultRedactionStyle)
+        try container.encode(launchAtLogin, forKey: .launchAtLogin)
+        try container.encode(aiRedactionEnabled, forKey: .aiRedactionEnabled)
+        try container.encodeIfPresent(selectedPresetID, forKey: .selectedPresetID)
+        try container.encode(fastRedaction, forKey: .fastRedaction)
+        try container.encode(customRules, forKey: .customRules)
+        try container.encode(aiEnginePreference, forKey: .aiEnginePreference)
+        try container.encode(openAICompatible, forKey: .openAICompatible)
+        try container.encode(embeddedModel, forKey: .embeddedModel)
+        try container.encode(decisionsAPI, forKey: .decisionsAPI)
+        try container.encode(autoFastRedactOnSelection, forKey: .autoFastRedactOnSelection)
+        try container.encode(unifyRedactionStyle, forKey: .unifyRedactionStyle)
     }
 }

@@ -49,9 +49,23 @@ public protocol PermissionChecking: Sendable {
 // MARK: - 快捷键协议
 
 /// 全局快捷键动作标识。
-public enum HotKeyAction: String, Sendable, Hashable, Codable {
+public enum HotKeyAction: String, Sendable, Hashable, CaseIterable, Codable {
+    /// 标准截屏（默认 F1）。
     case capture
+    /// 直接进入 OCR 识别模式（默认 F2）。
+    case captureOCR
+    /// 贴图剪贴板图像（默认 F3）。
     case pinClipboard
+    /// 截屏并直接贴图置顶（默认未绑定）。
+    case capturePin
+    /// 截屏并直接运行 AI 隐私打码（默认未绑定）。
+    case captureAIRedact
+    /// 截屏并直接快速保存到默认目录（默认未绑定）。
+    case captureQuickSave
+    /// 截屏并直接打开辅助编辑工作台（默认未绑定）。
+    case captureAssistant
+    /// 免框选直接截取当前屏幕并复制（默认未绑定）。
+    case captureFullscreen
 }
 
 /// 快捷键组合描述（Carbon 虚拟键码与修饰键掩码）。
@@ -118,6 +132,7 @@ public struct HotKeyDescriptor: Sendable, Hashable, Codable {
         public static let grave: UInt32 = 0x32
         public static let delete: UInt32 = 0x33
         public static let escape: UInt32 = 0x35
+        public static let keypadEnter: UInt32 = 0x4C
         public static let forwardDelete: UInt32 = 0x75
         public static let f1: UInt32 = 0x7A
         public static let f2: UInt32 = 0x78
@@ -155,8 +170,21 @@ public struct HotKeyDescriptor: Sendable, Hashable, Codable {
 
     /// 默认截图快捷键：F1（kVK_F1 = 0x7A）。
     public static let defaultCapture = HotKeyDescriptor(keyCode: KeyCode.f1, modifiers: 0)
+    /// 默认直接 OCR 识别快捷键：F2（kVK_F2 = 0x78）。
+    public static let defaultCaptureOCR = HotKeyDescriptor(keyCode: KeyCode.f2, modifiers: 0)
     /// 默认贴图快捷键：F3（kVK_F3 = 0x63）。
     public static let defaultPin = HotKeyDescriptor(keyCode: KeyCode.f3, modifiers: 0)
+
+    /// 返回指定全局快捷键动作的默认绑定（`nil` 表示默认未绑定，需由用户在设置页按需启用）。
+    public static func defaultDescriptor(for action: HotKeyAction) -> HotKeyDescriptor? {
+        switch action {
+        case .capture: .defaultCapture
+        case .captureOCR: .defaultCaptureOCR
+        case .pinClipboard: .defaultPin
+        case .capturePin, .captureAIRedact, .captureQuickSave, .captureAssistant, .captureFullscreen:
+            nil
+        }
+    }
 
     /// 面向界面展示的快捷键文本（按 macOS 标准修饰键顺序 ⌃⌥⇧⌘ 拼接键名）。
     public var displayString: String {
@@ -260,6 +288,13 @@ public protocol HotKeyRegistering: AnyObject {
         descriptor: HotKeyDescriptor,
         handler: @escaping @MainActor @Sendable () -> Void
     ) throws
+    /// 注册动作回调但不立即绑定全局热键，便于未启用动作后续在设置页随时录制生效。
+    func setHandler(
+        for action: HotKeyAction,
+        handler: @escaping @MainActor @Sendable () -> Void
+    )
+    /// 运行时重绑或清空（传 `nil` 停用）已有动作的快捷键，保留其处理回调。
+    func rebind(action: HotKeyAction, to descriptor: HotKeyDescriptor?) throws
     func unregister(action: HotKeyAction)
     func unregisterAll()
     /// 查询指定动作当前已成功注册的快捷键描述。
@@ -270,6 +305,13 @@ public protocol HotKeyRegistering: AnyObject {
 
 @MainActor
 public extension HotKeyRegistering {
+    func setHandler(
+        for action: HotKeyAction,
+        handler: @escaping @MainActor @Sendable () -> Void
+    ) {}
+
+    func rebind(action: HotKeyAction, to descriptor: HotKeyDescriptor?) throws {}
+
     func registeredDescriptor(for action: HotKeyAction) -> HotKeyDescriptor? {
         nil
     }

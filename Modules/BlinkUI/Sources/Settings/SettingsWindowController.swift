@@ -16,7 +16,7 @@ public final class SettingsWindowController: NSWindowController {
         semanticRouter: SemanticEngineRouter = SemanticEngineRouter(),
         embeddedModelManager: (any EmbeddedModelManaging)? = nil,
         secretStore: any SecretStoring = KeychainSecretStore(),
-        onRebindHotKey: @escaping (HotKeyAction, HotKeyDescriptor) -> (any Error)?
+        onRebindHotKey: @escaping (HotKeyAction, HotKeyDescriptor?) -> (any Error)?
     ) {
         let rootView = SettingsRootView(
             settingsStore: settingsStore,
@@ -58,6 +58,7 @@ public final class SettingsWindowController: NSWindowController {
 
 private enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
     case general
+    case shortcuts
     case rules
     case aiPresets
     case permissions
@@ -67,6 +68,7 @@ private enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .general: "通用"
+        case .shortcuts: "快捷键"
         case .rules: "打码规则"
         case .aiPresets: "AI 与预设"
         case .permissions: "权限"
@@ -76,6 +78,7 @@ private enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
     var symbolName: String {
         switch self {
         case .general: "gearshape.fill"
+        case .shortcuts: "keyboard.fill"
         case .rules: "eye.slash.fill"
         case .aiPresets: "wand.and.sparkles"
         case .permissions: "lock.shield.fill"
@@ -86,6 +89,8 @@ private enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
         let colors: [Color] = switch self {
         case .general:
             [Color(hex: 0x8E939E), Color(hex: 0x636873)]
+        case .shortcuts:
+            [Color(hex: 0xF59E0B), Color(hex: 0xD97706)]
         case .rules:
             [Color(hex: 0x3B82F6), Color(hex: 0x1D4ED8)]
         case .aiPresets:
@@ -107,7 +112,7 @@ private struct SettingsRootView: View {
     let semanticRouter: SemanticEngineRouter
     let embeddedModelManager: (any EmbeddedModelManaging)?
     let secretStore: any SecretStoring
-    let onRebindHotKey: (HotKeyAction, HotKeyDescriptor) -> (any Error)?
+    let onRebindHotKey: (HotKeyAction, HotKeyDescriptor?) -> (any Error)?
 
     @State private var selectedPane: SettingsPane? = .general
 
@@ -142,6 +147,12 @@ private struct SettingsRootView: View {
                     switch selectedPane ?? .general {
                     case .general:
                         GeneralSettingsPage(
+                            settingsStore: settingsStore,
+                            hotKeyRegister: hotKeyRegister,
+                            onOpenShortcuts: { selectedPane = .shortcuts }
+                        )
+                    case .shortcuts:
+                        ShortcutsSettingsPage(
                             settingsStore: settingsStore,
                             hotKeyRegister: hotKeyRegister,
                             onRebindHotKey: onRebindHotKey
@@ -260,10 +271,14 @@ private struct SettingsStatusPill: View {
 
 private struct KeycapBadge: View {
     let label: String
-    let shortcut: String
+    let shortcut: String?
     var isRecording: Bool = false
     var hasConflict: Bool = false
     var onTap: (() -> Void)?
+
+    private var isUnassigned: Bool {
+        !isRecording && shortcut == nil
+    }
 
     var body: some View {
         let content = HStack(spacing: 5) {
@@ -276,12 +291,12 @@ private struct KeycapBadge: View {
                         .font(.system(size: 9.5))
                         .foregroundStyle(Color(nsColor: BlinkColor.dangerRed))
                 }
-                Text(isRecording ? "录制中…" : shortcut)
-                    .font(.system(size: 11, weight: .semibold, design: isRecording ? .default : .monospaced))
+                Text(isRecording ? "录制中…" : (shortcut ?? "未设置"))
+                    .font(.system(size: 11, weight: isUnassigned ? .regular : .semibold, design: (isRecording || isUnassigned) ? .default : .monospaced))
                     .foregroundStyle(
                         isRecording
                             ? Color.accentColor
-                            : (hasConflict ? Color(nsColor: BlinkColor.dangerRed) : Color.primary)
+                            : (hasConflict ? Color(nsColor: BlinkColor.dangerRed) : (isUnassigned ? Color.secondary : Color.primary))
                     )
             }
             .padding(.horizontal, 6)
@@ -289,7 +304,7 @@ private struct KeycapBadge: View {
             .background(
                 isRecording
                     ? Color.accentColor.opacity(0.14)
-                    : (hasConflict ? Color(nsColor: BlinkColor.dangerRed).opacity(0.12) : Color.primary.opacity(0.08)),
+                    : (hasConflict ? Color(nsColor: BlinkColor.dangerRed).opacity(0.12) : Color.primary.opacity(isUnassigned ? 0.04 : 0.08)),
                 in: RoundedRectangle(cornerRadius: 5, style: .continuous)
             )
             .overlay(
@@ -308,9 +323,46 @@ private struct KeycapBadge: View {
                 content
             }
             .buttonStyle(.plain)
-            .help("点击立即修改\(label)快捷键")
+            .help("前往「快捷键」修改\(label)快捷键")
         } else {
             content
+        }
+    }
+}
+
+private extension HotKeyAction {
+    static let coreActions: [HotKeyAction] = [.capture, .captureOCR, .pinClipboard]
+    static let directActions: [HotKeyAction] = [
+        .capturePin,
+        .captureAIRedact,
+        .captureQuickSave,
+        .captureAssistant,
+        .captureFullscreen,
+    ]
+
+    var settingsTitle: String {
+        switch self {
+        case .capture: "标准截屏"
+        case .captureOCR: "直接 OCR 识别"
+        case .pinClipboard: "贴图剪贴板"
+        case .capturePin: "截屏并直接贴图"
+        case .captureAIRedact: "截屏并直接 AI 打码"
+        case .captureQuickSave: "截屏并快速保存"
+        case .captureAssistant: "截屏并进辅助工作台"
+        case .captureFullscreen: "截取当前屏幕并复制"
+        }
+    }
+
+    var settingsSubtitle: String {
+        switch self {
+        case .capture: "全局呼出全屏定格选区与快速打码工具栏，支持组合键或功能键"
+        case .captureOCR: "框选区域或单击吸附窗口后自动提取纯文本并复制到剪贴板"
+        case .pinClipboard: "将当前剪贴板图像直接悬浮置顶显示，支持组合键或功能键"
+        case .capturePin: "框选区域或单击吸附窗口后直接生成置顶贴图窗口"
+        case .captureAIRedact: "框选区域或单击吸附窗口后立即运行完整 AI 隐私打码"
+        case .captureQuickSave: "框选区域或单击吸附窗口后直接保存到默认保存目录"
+        case .captureAssistant: "框选区域或单击吸附窗口后直接打开辅助精细编辑窗口"
+        case .captureFullscreen: "免框选，立即捕获当前鼠标所在显示器完整画面到剪贴板"
         }
     }
 }
@@ -329,57 +381,181 @@ private struct HotKeyQuickPreset: Identifiable, Hashable {
         return descriptor.displayString
     }
 
-    static let capturePresets: [HotKeyQuickPreset] = [
-        HotKeyQuickPreset(descriptor: .defaultCapture, note: "默认"),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.a, modifiers: HotKeyDescriptor.Modifiers.option),
-            note: "顺手单手"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(
-                keyCode: HotKeyDescriptor.KeyCode.a,
-                modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
-            ),
-            note: "常用组合"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(
-                keyCode: HotKeyDescriptor.KeyCode.a,
-                modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
-            ),
-            note: "低冲突"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.num1, modifiers: HotKeyDescriptor.Modifiers.option),
-            note: "数字组合"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(
-                keyCode: HotKeyDescriptor.KeyCode.num2,
-                modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
-            ),
-            note: "数字组合"
-        ),
-    ]
+    static func presets(for action: HotKeyAction) -> [HotKeyQuickPreset] {
+        switch action {
+        case .capture:
+            return [
+                HotKeyQuickPreset(descriptor: .defaultCapture, note: "默认"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.a, modifiers: HotKeyDescriptor.Modifiers.option),
+                    note: "顺手单手"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.a,
+                        modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "常用组合"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.a,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.num1, modifiers: HotKeyDescriptor.Modifiers.option),
+                    note: "数字组合"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.num2,
+                        modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "数字组合"
+                ),
+            ]
 
-    static let pinPresets: [HotKeyQuickPreset] = [
-        HotKeyQuickPreset(descriptor: .defaultPin, note: "默认"),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.s, modifiers: HotKeyDescriptor.Modifiers.option),
-            note: "顺手单手"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(
-                keyCode: HotKeyDescriptor.KeyCode.t,
-                modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
-            ),
-            note: "常用组合"
-        ),
-        HotKeyQuickPreset(
-            descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.num3, modifiers: HotKeyDescriptor.Modifiers.option),
-            note: "数字组合"
-        ),
-    ]
+        case .captureOCR:
+            return [
+                HotKeyQuickPreset(descriptor: .defaultCaptureOCR, note: "默认"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.o,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.o,
+                        modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "常用组合"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.num2, modifiers: HotKeyDescriptor.Modifiers.option),
+                    note: "数字组合"
+                ),
+            ]
+
+        case .pinClipboard:
+            return [
+                HotKeyQuickPreset(descriptor: .defaultPin, note: "默认"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.s, modifiers: HotKeyDescriptor.Modifiers.option),
+                    note: "顺手单手"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.t,
+                        modifiers: HotKeyDescriptor.Modifiers.command | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "常用组合"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.num3, modifiers: HotKeyDescriptor.Modifiers.option),
+                    note: "数字组合"
+                ),
+            ]
+
+        case .capturePin:
+            return [
+                HotKeyQuickPreset(descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.f4, modifiers: 0), note: "功能键"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.p,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.p,
+                        modifiers: HotKeyDescriptor.Modifiers.option | HotKeyDescriptor.Modifiers.command
+                    ),
+                    note: "组合键"
+                ),
+            ]
+
+        case .captureAIRedact:
+            return [
+                HotKeyQuickPreset(descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.f5, modifiers: 0), note: "功能键"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.d,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.d,
+                        modifiers: HotKeyDescriptor.Modifiers.option | HotKeyDescriptor.Modifiers.command
+                    ),
+                    note: "组合键"
+                ),
+            ]
+
+        case .captureQuickSave:
+            return [
+                HotKeyQuickPreset(descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.f6, modifiers: 0), note: "功能键"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.s,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.s,
+                        modifiers: HotKeyDescriptor.Modifiers.option | HotKeyDescriptor.Modifiers.command
+                    ),
+                    note: "组合键"
+                ),
+            ]
+
+        case .captureAssistant:
+            return [
+                HotKeyQuickPreset(descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.f7, modifiers: 0), note: "功能键"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.e,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.e,
+                        modifiers: HotKeyDescriptor.Modifiers.option | HotKeyDescriptor.Modifiers.command
+                    ),
+                    note: "组合键"
+                ),
+            ]
+
+        case .captureFullscreen:
+            return [
+                HotKeyQuickPreset(descriptor: HotKeyDescriptor(keyCode: HotKeyDescriptor.KeyCode.f8, modifiers: 0), note: "功能键"),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.f,
+                        modifiers: HotKeyDescriptor.Modifiers.control | HotKeyDescriptor.Modifiers.shift
+                    ),
+                    note: "低冲突"
+                ),
+                HotKeyQuickPreset(
+                    descriptor: HotKeyDescriptor(
+                        keyCode: HotKeyDescriptor.KeyCode.f,
+                        modifiers: HotKeyDescriptor.Modifiers.option | HotKeyDescriptor.Modifiers.command
+                    ),
+                    note: "组合键"
+                ),
+            ]
+        }
+    }
 }
 
 // MARK: - 1. 通用设置页
@@ -387,19 +563,12 @@ private struct HotKeyQuickPreset: Identifiable, Hashable {
 private struct GeneralSettingsPage: View {
     let settingsStore: UserDefaultsSettingsStore
     let hotKeyRegister: HotKeyRegistering
-    let onRebindHotKey: (HotKeyAction, HotKeyDescriptor) -> (any Error)?
+    let onOpenShortcuts: () -> Void
 
     @State private var launchAtLoginError: String?
-    @State private var captureHotKeyError: String?
-    @State private var pinHotKeyError: String?
-    @State private var recordingAction: HotKeyAction?
 
-    private var effectiveCaptureError: String? {
-        captureHotKeyError ?? Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .capture))
-    }
-
-    private var effectivePinError: String? {
-        pinHotKeyError ?? Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .pinClipboard))
+    private var enabledGlobalHotKeyCount: Int {
+        HotKeyAction.allCases.filter { settingsStore.settings.hotKey(for: $0) != nil }.count
     }
 
     var body: some View {
@@ -432,31 +601,33 @@ private struct GeneralSettingsPage: View {
 
                     Spacer()
 
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         KeycapBadge(
                             label: "截屏",
-                            shortcut: settingsStore.settings.captureHotKey.displayString,
-                            isRecording: recordingAction == .capture,
-                            hasConflict: effectiveCaptureError != nil
-                        ) {
-                            recordingAction = (recordingAction == .capture) ? nil : .capture
-                        }
+                            shortcut: settingsStore.settings.captureHotKey?.displayString,
+                            hasConflict: hotKeyRegister.registrationError(for: .capture) != nil,
+                            onTap: onOpenShortcuts
+                        )
+                        KeycapBadge(
+                            label: "OCR",
+                            shortcut: settingsStore.settings.captureOCRHotKey?.displayString,
+                            hasConflict: hotKeyRegister.registrationError(for: .captureOCR) != nil,
+                            onTap: onOpenShortcuts
+                        )
                         KeycapBadge(
                             label: "贴图",
-                            shortcut: settingsStore.settings.pinHotKey.displayString,
-                            isRecording: recordingAction == .pinClipboard,
-                            hasConflict: effectivePinError != nil
-                        ) {
-                            recordingAction = (recordingAction == .pinClipboard) ? nil : .pinClipboard
-                        }
+                            shortcut: settingsStore.settings.pinHotKey?.displayString,
+                            hasConflict: hotKeyRegister.registrationError(for: .pinClipboard) != nil,
+                            onTap: onOpenShortcuts
+                        )
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             }
 
-            // 卡片 1：启动与快捷键
-            SettingsCard(title: "启动与快捷键") {
+            // 卡片 1：启动与快捷键入口
+            SettingsCard(title: "启动与呼出") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -489,37 +660,23 @@ private struct GeneralSettingsPage: View {
 
                 SettingsRowDivider()
 
-                HotKeySettingRow(
-                    action: .capture,
-                    title: "截屏快捷键",
-                    subtitle: "全局呼出全屏定格选区与快速打码工具栏，支持组合键或功能键",
-                    descriptor: settingsStore.settings.captureHotKey,
-                    defaultDescriptor: .defaultCapture,
-                    quickPresets: HotKeyQuickPreset.capturePresets,
-                    errorMessage: effectiveCaptureError,
-                    recordingAction: $recordingAction
-                ) { newDescriptor in
-                    rebind(action: .capture, descriptor: newDescriptor)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("全局与截图内快捷键")
+                            .font(.system(size: 13))
+                        Text("已启用 \(enabledGlobalHotKeyCount)/\(HotKeyAction.allCases.count) 项全局热键，支持自定义录制、停用与速查表")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("管理快捷键…") {
+                        onOpenShortcuts()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
-                SettingsRowDivider()
-
-                HotKeySettingRow(
-                    action: .pinClipboard,
-                    title: "贴图剪贴板快捷键",
-                    subtitle: "将当前剪贴板图像直接悬浮置顶显示，支持组合键或功能键",
-                    descriptor: settingsStore.settings.pinHotKey,
-                    defaultDescriptor: .defaultPin,
-                    quickPresets: HotKeyQuickPreset.pinPresets,
-                    errorMessage: effectivePinError,
-                    recordingAction: $recordingAction
-                ) { newDescriptor in
-                    rebind(action: .pinClipboard, descriptor: newDescriptor)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 11)
             }
 
             // 卡片 2：截图与打码
@@ -674,10 +831,6 @@ private struct GeneralSettingsPage: View {
         }
         .onAppear {
             syncLaunchAtLoginStatus()
-            refreshHotKeyErrors()
-        }
-        .onDisappear {
-            recordingAction = nil
         }
     }
 
@@ -704,42 +857,6 @@ private struct GeneralSettingsPage: View {
         }
     }
 
-    private func rebind(action: HotKeyAction, descriptor: HotKeyDescriptor) {
-        let error = onRebindHotKey(action, descriptor)
-        let localized = Self.localizedHotKeyError(error)
-        switch action {
-        case .capture:
-            captureHotKeyError = localized
-            pinHotKeyError = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .pinClipboard))
-        case .pinClipboard:
-            pinHotKeyError = localized
-            captureHotKeyError = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .capture))
-        }
-    }
-
-    private func refreshHotKeyErrors() {
-        captureHotKeyError = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .capture))
-        pinHotKeyError = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: .pinClipboard))
-    }
-
-    private static func localizedHotKeyError(_ error: (any Error)?) -> String? {
-        guard let error else { return nil }
-        if let hotKeyError = error as? HotKeyError {
-            switch hotKeyError {
-            case let .conflict(existingAction):
-                let name = (existingAction == .capture) ? "「截屏」" : "「贴图」"
-                return "该组合键已被\(name)占用，请换用其他组合"
-            case .registerFailed:
-                return "该组合键可能已被系统或其他应用占用，请换用其他组合"
-            case .installHandlerFailed:
-                return "全局快捷键监听初始化失败，请重试"
-            case .handlerNotFound:
-                return "快捷键动作尚未就绪，请重启应用后重试"
-            }
-        }
-        return "该快捷键无法注册或存在冲突，请换用其他组合"
-    }
-
     private func chooseSaveDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -750,6 +867,232 @@ private struct GeneralSettingsPage: View {
         if panel.runModal() == .OK, let url = panel.url {
             settingsStore.update { $0.defaultSaveDirectoryPath = url.path(percentEncoded: false) }
         }
+    }
+}
+
+// MARK: - 1.5 快捷键管理与速查表页
+
+private struct ShortcutsSettingsPage: View {
+    let settingsStore: UserDefaultsSettingsStore
+    let hotKeyRegister: HotKeyRegistering
+    let onRebindHotKey: (HotKeyAction, HotKeyDescriptor?) -> (any Error)?
+
+    @State private var hotKeyErrors: [HotKeyAction: String] = [:]
+    @State private var recordingAction: HotKeyAction?
+
+    private var enabledCount: Int {
+        HotKeyAction.allCases.filter { settingsStore.settings.hotKey(for: $0) != nil }.count
+    }
+
+    private var hasAnyNonDefaultHotKey: Bool {
+        HotKeyAction.allCases.contains { action in
+            settingsStore.settings.hotKey(for: action) != HotKeyDescriptor.defaultDescriptor(for: action)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // 顶部状态摘要卡片
+            SettingsCard {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
+                            .fill(Color(nsColor: BlinkColor.warnAmber).opacity(0.16))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "keyboard.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: BlinkColor.warnAmber))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已启用 \(enabledCount)/\(HotKeyAction.allCases.count) 项全局直达热键")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("点击任意键帽即可录制，录制时按 ⌫ 或点击右侧清除可停用该热键")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if hasAnyNonDefaultHotKey {
+                        Button("全部恢复默认") {
+                            recordingAction = nil
+                            restoreAllDefaults()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+            }
+
+            // 卡片 1：核心全局快捷键（预置低冲突默认值）
+            SettingsCard(title: "核心全局快捷键") {
+                ForEach(Array(HotKeyAction.coreActions.enumerated()), id: \.element) { index, action in
+                    if index > 0 {
+                        SettingsRowDivider()
+                    }
+                    HotKeySettingRow(
+                        action: action,
+                        title: action.settingsTitle,
+                        subtitle: action.settingsSubtitle,
+                        descriptor: settingsStore.settings.hotKey(for: action),
+                        defaultDescriptor: HotKeyDescriptor.defaultDescriptor(for: action),
+                        quickPresets: HotKeyQuickPreset.presets(for: action),
+                        errorMessage: effectiveError(for: action),
+                        recordingAction: $recordingAction
+                    ) { newDescriptor in
+                        rebind(action: action, descriptor: newDescriptor)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+            }
+
+            // 卡片 2：更多直达模式（默认未绑定，按需启用）
+            SettingsCard(title: "更多直达模式（按需启用）") {
+                ForEach(Array(HotKeyAction.directActions.enumerated()), id: \.element) { index, action in
+                    if index > 0 {
+                        SettingsRowDivider()
+                    }
+                    HotKeySettingRow(
+                        action: action,
+                        title: action.settingsTitle,
+                        subtitle: action.settingsSubtitle,
+                        descriptor: settingsStore.settings.hotKey(for: action),
+                        defaultDescriptor: HotKeyDescriptor.defaultDescriptor(for: action),
+                        quickPresets: HotKeyQuickPreset.presets(for: action),
+                        errorMessage: effectiveError(for: action),
+                        recordingAction: $recordingAction
+                    ) { newDescriptor in
+                        rebind(action: action, descriptor: newDescriptor)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+            }
+
+            // 卡片 3：截图模式内快捷键速查表（固定键位）
+            SettingsCard(title: "截图模式内快捷键速查表") {
+                ForEach(Array(OverlayShortcutCatalog.sections.enumerated()), id: \.element.id) { sectionIdx, section in
+                    if sectionIdx > 0 {
+                        Divider()
+                            .opacity(0.55)
+                    }
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(section.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 11)
+                            .padding(.bottom, 5)
+
+                        ForEach(Array(section.items.enumerated()), id: \.element.id) { itemIdx, item in
+                            if itemIdx > 0 {
+                                SettingsRowDivider()
+                            }
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text(item.detail)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                HStack(spacing: 4) {
+                                    ForEach(item.keys, id: \.self) { key in
+                                        Text(key)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                Color.primary.opacity(0.07),
+                                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.6)
+                                            )
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            refreshHotKeyErrors()
+        }
+        .onDisappear {
+            recordingAction = nil
+        }
+    }
+
+    private func effectiveError(for action: HotKeyAction) -> String? {
+        hotKeyErrors[action] ?? Self.localizedHotKeyError(hotKeyRegister.registrationError(for: action))
+    }
+
+    private func rebind(action: HotKeyAction, descriptor: HotKeyDescriptor?) {
+        let error = onRebindHotKey(action, descriptor)
+        if let localized = Self.localizedHotKeyError(error) {
+            hotKeyErrors[action] = localized
+        } else {
+            hotKeyErrors.removeValue(forKey: action)
+        }
+        for other in HotKeyAction.allCases where other != action {
+            if let existingError = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: other)) {
+                hotKeyErrors[other] = existingError
+            } else {
+                hotKeyErrors.removeValue(forKey: other)
+            }
+        }
+    }
+
+    private func restoreAllDefaults() {
+        // 先清空非默认项避免互相抢占，再恢复全部默认值。
+        for action in HotKeyAction.allCases {
+            _ = onRebindHotKey(action, nil)
+        }
+        for action in HotKeyAction.allCases {
+            let defaultDesc = HotKeyDescriptor.defaultDescriptor(for: action)
+            rebind(action: action, descriptor: defaultDesc)
+        }
+    }
+
+    private func refreshHotKeyErrors() {
+        var next: [HotKeyAction: String] = [:]
+        for action in HotKeyAction.allCases {
+            if let message = Self.localizedHotKeyError(hotKeyRegister.registrationError(for: action)) {
+                next[action] = message
+            }
+        }
+        hotKeyErrors = next
+    }
+
+    private static func localizedHotKeyError(_ error: (any Error)?) -> String? {
+        guard let error else { return nil }
+        if let hotKeyError = error as? HotKeyError {
+            switch hotKeyError {
+            case let .conflict(existingAction):
+                return "该组合键已被「\(existingAction.settingsTitle)」占用，请换用其他组合"
+            case .registerFailed:
+                return "该组合键可能已被系统或其他应用占用，请换用其他组合"
+            case .installHandlerFailed:
+                return "全局快捷键监听初始化失败，请重试"
+            case .handlerNotFound:
+                return "快捷键动作尚未就绪，请重启应用后重试"
+            }
+        }
+        return "该快捷键无法注册或存在冲突，请换用其他组合"
     }
 }
 
@@ -783,12 +1126,12 @@ private struct HotKeySettingRow: View {
     let action: HotKeyAction
     let title: String
     let subtitle: String
-    let descriptor: HotKeyDescriptor
-    let defaultDescriptor: HotKeyDescriptor
+    let descriptor: HotKeyDescriptor?
+    let defaultDescriptor: HotKeyDescriptor?
     let quickPresets: [HotKeyQuickPreset]
     let errorMessage: String?
     @Binding var recordingAction: HotKeyAction?
-    let onCommit: (HotKeyDescriptor) -> Void
+    let onCommit: (HotKeyDescriptor?) -> Void
 
     @State private var activeModifiers: UInt32 = 0
     @State private var validationHint: String?
@@ -800,13 +1143,19 @@ private struct HotKeySettingRow: View {
     }
 
     private var capsuleTitle: String {
-        guard isRecording else { return descriptor.displayString }
-        return Self.modifierPreviewText(for: activeModifiers)
+        if isRecording {
+            return Self.modifierPreviewText(for: activeModifiers)
+        }
+        return descriptor?.displayString ?? "未设置"
+    }
+
+    private var isUnassigned: Bool {
+        !isRecording && descriptor == nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 13))
@@ -824,27 +1173,57 @@ private struct HotKeySettingRow: View {
                     }
                 } label: {
                     Text(capsuleTitle)
-                        .font(.system(size: 12, weight: .semibold, design: (isRecording && activeModifiers == 0) ? .default : .monospaced))
-                        .foregroundStyle(isRecording ? Color.accentColor : (errorMessage != nil ? Color(nsColor: BlinkColor.dangerRed) : Color.primary))
+                        .font(.system(
+                            size: 12,
+                            weight: isUnassigned ? .regular : .semibold,
+                            design: ((isRecording && activeModifiers == 0) || isUnassigned) ? .default : .monospaced
+                        ))
+                        .foregroundStyle(
+                            isRecording
+                                ? Color.accentColor
+                                : (errorMessage != nil
+                                    ? Color(nsColor: BlinkColor.dangerRed)
+                                    : (isUnassigned ? Color.secondary : Color.primary))
+                        )
                         .padding(.horizontal, 12)
                         .frame(minWidth: 68, minHeight: 26, maxHeight: 26)
                         .background(
                             Capsule()
-                                .fill(isRecording ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06))
+                                .fill(
+                                    isRecording
+                                        ? Color.accentColor.opacity(0.12)
+                                        : Color.primary.opacity(isUnassigned ? 0.035 : 0.06)
+                                )
                         )
                         .overlay(
                             Capsule()
                                 .strokeBorder(
                                     isRecording
                                         ? Color.accentColor
-                                        : (errorMessage != nil ? Color(nsColor: BlinkColor.dangerRed).opacity(0.7) : Color.primary.opacity(0.14)),
+                                        : (errorMessage != nil
+                                            ? Color(nsColor: BlinkColor.dangerRed).opacity(0.7)
+                                            : Color.primary.opacity(isUnassigned ? 0.10 : 0.14)),
                                     lineWidth: isRecording ? 1.4 : 0.8
                                 )
                         )
                         .background(HotKeyAnchorProbe(box: anchorBox))
                 }
                 .buttonStyle(.plain)
-                .help("点击后直接按下新组合键（Esc 取消）")
+                .help("点击后按下新组合键（Esc 取消，⌫ 停用）")
+
+                if descriptor != nil {
+                    Button {
+                        stopRecording()
+                        onCommit(nil)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空并停用此快捷键")
+                }
 
                 Menu {
                     Section("常用组合键快选") {
@@ -862,11 +1241,28 @@ private struct HotKeySettingRow: View {
                         }
                     }
 
-                    if descriptor != defaultDescriptor {
+                    if descriptor != nil {
                         Divider()
-                        Button("恢复默认（\(defaultDescriptor.displayString)）") {
+                        Button("停用（清空快捷键）") {
                             stopRecording()
-                            onCommit(defaultDescriptor)
+                            onCommit(nil)
+                        }
+                    }
+
+                    if descriptor != defaultDescriptor {
+                        if descriptor == nil {
+                            Divider()
+                        }
+                        if let defaultDescriptor {
+                            Button("恢复默认（\(defaultDescriptor.displayString)）") {
+                                stopRecording()
+                                onCommit(defaultDescriptor)
+                            }
+                        } else {
+                            Button("恢复默认（未设置）") {
+                                stopRecording()
+                                onCommit(nil)
+                            }
                         }
                     }
                 } label: {
@@ -891,16 +1287,7 @@ private struct HotKeySettingRow: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("快速选择常用组合键")
-
-                if descriptor != defaultDescriptor {
-                    Button("恢复默认") {
-                        stopRecording()
-                        onCommit(defaultDescriptor)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
+                .help("快速选择常用组合键或停用")
             }
 
             if let validationHint, !validationHint.isEmpty {
@@ -968,9 +1355,17 @@ private struct HotKeySettingRow: View {
                     return nil
                 }
                 let modifiers = carbonModifiers(from: event.modifierFlags)
+                // 无修饰键按下 Delete / Forward Delete 直接清空停用该快捷键。
+                if modifiers == 0,
+                   keyCode == HotKeyDescriptor.KeyCode.delete || keyCode == HotKeyDescriptor.KeyCode.forwardDelete
+                {
+                    stopRecording()
+                    onCommit(nil)
+                    return nil
+                }
                 let isFunctionKey = Self.functionKeyCodes.contains(keyCode)
                 guard isFunctionKey || modifiers != 0 else {
-                    validationHint = "请配合 ⌘ / ⇧ / ⌥ / ⌃ 组成组合键，或直接使用 F1–F20"
+                    validationHint = "请配合 ⌘ / ⇧ / ⌥ / ⌃ 组成组合键，或直接使用 F1–F20（按 ⌫ 清空停用）"
                     return nil
                 }
                 let next = HotKeyDescriptor(keyCode: keyCode, modifiers: modifiers)
@@ -1015,7 +1410,7 @@ private struct HotKeySettingRow: View {
         if modifiers & HotKeyDescriptor.Modifiers.option != 0 { parts.append("⌥") }
         if modifiers & HotKeyDescriptor.Modifiers.shift != 0 { parts.append("⇧") }
         if modifiers & HotKeyDescriptor.Modifiers.command != 0 { parts.append("⌘") }
-        return parts.isEmpty ? "按下组合键 (Esc 取消)" : "\(parts.joined(separator: " ")) …"
+        return parts.isEmpty ? "按下快捷键 (Esc 取消)" : "\(parts.joined(separator: " ")) …"
     }
 
     /// 修饰键本身的虚拟键码（Right/Left Command、Shift、Option、Control、CapsLock、Fn）。

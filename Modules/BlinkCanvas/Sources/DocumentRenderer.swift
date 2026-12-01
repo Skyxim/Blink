@@ -125,16 +125,16 @@ public final class DocumentRenderer {
         return previewImage
     }
 
-    /// 渲染完整分辨率图像（底图 + 启用打码层 + 全部矢量标注），供画布预览使用。
-    public func renderFullImage(document: CaptureDocument) -> CGImage {
-        let redactedBase = renderRedactedBaseImage(document: document)
+    /// 渲染完整分辨率图像（底图 + 可选启用打码层 + 全部矢量标注），供画布预览与导出使用。
+    public func renderFullImage(document: CaptureDocument, includeRedactions: Bool = true) -> CGImage {
+        let baseImage = includeRedactions ? renderRedactedBaseImage(document: document) : document.frame.image
         guard !document.annotations.isEmpty else {
-            return redactedBase
+            return baseImage
         }
 
-        let width = redactedBase.width
-        let height = redactedBase.height
-        let colorSpace = Self.outputColorSpace(for: redactedBase)
+        let width = baseImage.width
+        let height = baseImage.height
+        let colorSpace = Self.outputColorSpace(for: baseImage)
 
         guard let context = CGContext(
             data: nil,
@@ -146,13 +146,13 @@ public final class DocumentRenderer {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             BlinkLog.canvas.error("failed to create bitmap context for full image rendering")
-            return redactedBase
+            return baseImage
         }
 
         context.interpolationQuality = .high
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
-        context.draw(redactedBase, in: CGRect(x: 0, y: 0, width: width, height: height))
+        context.draw(baseImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         // 翻转到左上原点（PixelRect 规范坐标系）绘制矢量标注。
         context.saveGState()
@@ -163,7 +163,7 @@ public final class DocumentRenderer {
 
         guard let rendered = context.makeImage() else {
             BlinkLog.canvas.error("failed to finalize rendered full image")
-            return redactedBase
+            return baseImage
         }
         return rendered
     }
