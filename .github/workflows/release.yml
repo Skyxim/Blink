@@ -15,20 +15,24 @@ on:
         required: false
         default: true
         type: boolean
+      sync_homebrew_only:
+        description: '仅同步已发布的稳定版到 Homebrew（不构建、不发布）'
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
-    name: 测试、无证书打包并发布 GitHub Release
-    # 若 GitHub 托管池调整，可切换至最新支持 macOS 26 SDK 的 Apple Silicon runner
-    runs-on: macos-26
-
+  version:
+    name: 解析发布版本
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
-      - name: 检出仓库代码
-        uses: actions/checkout@v4
-
       - name: 解析版本号
         id: version
         env:
@@ -51,6 +55,21 @@ jobs:
           else
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
+
+  release:
+    needs: version
+    if: github.event_name != 'workflow_dispatch' || !inputs.sync_homebrew_only
+    permissions:
+      contents: write
+    name: 测试、无证书打包并发布 GitHub Release
+    # 若 GitHub 托管池调整，可切换至最新支持 macOS 26 SDK 的 Apple Silicon runner
+    runs-on: macos-26
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 缓存 Homebrew downloads
         uses: actions/cache@v4
@@ -204,7 +223,7 @@ jobs:
 
       - name: 打包 DMG 与校验文件
         run: |
-          ARGS=(--version "${{ steps.version.outputs.version }}" --output-dir dist --sign-identity "${{ steps.codesign.outputs.identity }}")
+          ARGS=(--version "${{ needs.version.outputs.version }}" --output-dir dist --sign-identity "${{ steps.codesign.outputs.identity }}")
           if [[ -n "${{ steps.codesign.outputs.keychain }}" ]]; then
             ARGS+=(--keychain "${{ steps.codesign.outputs.keychain }}")
           fi
@@ -221,9 +240,9 @@ jobs:
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: Blink ${{ steps.version.outputs.tag_name }}
-          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          tag_name: ${{ needs.version.outputs.tag_name }}
+          name: Blink ${{ needs.version.outputs.tag_name }}
+          prerelease: ${{ needs.version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
@@ -249,64 +268,115 @@ jobs:
             shasum -a 256 -c SHA256SUMS.txt
             ```
           files: |
-            dist/Blink-${{ steps.version.outputs.version }}-arm64.dmg
+            dist/Blink-${{ needs.version.outputs.version }}-arm64.dmg
             dist/SHA256SUMS.txt
 
-      - name: 检测可选发布密钥配置
-        id: tap_secrets
+  homebrew:
+    name: 同步 Homebrew Tap
+    needs: [version, release]
+    if: >-
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      (needs.release.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && inputs.sync_homebrew_only && needs.release.result == 'skipped')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.sync_homebrew_only || inputs.publish_homebrew_tap)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: blink-homebrew-tap
+    steps:
+      - name: 校验已发布 DMG 的校验值
+        id: release_asset
         env:
-          PROTON_PASS_PAT: ${{ secrets.PROTON_PASS_PAT }}
-          FALLBACK_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          if [[ -n "${PROTON_PASS_PAT}" ]]; then
-            echo "has_proton_pass=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_proton_pass=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ -n "${FALLBACK_TAP_TOKEN}" ]]; then
-            echo "has_fallback_token=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_fallback_token=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: 从 Proton Pass 加载 Homebrew Tap 密钥
-        if: steps.tap_secrets.outputs.has_proton_pass == 'true'
-        uses: protonpass/load-secret-action@v1.1.0
-        with:
-          personal-access-token: ${{ secrets.PROTON_PASS_PAT }}
-          export-env: true
-        env:
-          HOMEBREW_TAP_TOKEN: "pass://Env/ci/HOMEBREW_TAP_TOKEN"
-
-      - name: 更新 Homebrew 通用 Tap Cask
-        if: >-
-          steps.version.outputs.is_prerelease != 'true' &&
-          (github.event_name != 'workflow_dispatch' || inputs.publish_homebrew_tap) &&
-          (env.HOMEBREW_TAP_TOKEN != '' || steps.tap_secrets.outputs.has_fallback_token == 'true')
-        env:
-          FALLBACK_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_REPO: ${{ github.repository }}
-          HOMEBREW_TAP_REPO: Skyxim/homebrew-tap
+          RELEASE_TAG: ${{ needs.version.outputs.tag_name }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          SYNC_ONLY: ${{ inputs.sync_homebrew_only }}
         run: |
           set -euo pipefail
-
-          TAP_TOKEN="${HOMEBREW_TAP_TOKEN:-${FALLBACK_HOMEBREW_TAP_TOKEN:-}}"
-          if [[ -z "$TAP_TOKEN" ]]; then
-            echo "Homebrew Tap token not configured, skipping Cask update."
+          if [[ "${RELEASE_VERSION}" == *-* ]]; then
+            if [[ "${SYNC_ONLY}" == "true" ]]; then
+              echo "::error::Homebrew sync requires a stable release."
+              exit 1
+            fi
+            echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          DMG_NAME="Blink-${RELEASE_VERSION}-arm64.dmg"
-          SHA_DMG="$(awk -v target="$DMG_NAME" '$2 == target {print $1}' dist/SHA256SUMS.txt)"
-          if [[ -z "$SHA_DMG" ]]; then
-            echo "error: sha256 for ${DMG_NAME} not found in dist/SHA256SUMS.txt" >&2
+          release_json="$(gh api "repos/${RELEASE_REPO}/releases/tags/${RELEASE_TAG}")"
+          dmg="Blink-${RELEASE_VERSION}-arm64.dmg"
+          digest="$(jq -er --arg filename "$dmg" \
+            'select(.draft == false and .prerelease == false) |
+             [.assets[] | select(.name == $filename and .state == "uploaded") | .digest] |
+             if length == 1 then .[0] else empty end' <<< "$release_json")"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::The published DMG SHA-256 is missing or invalid."
             exit 1
           fi
+          tmp="$(mktemp -d "${RUNNER_TEMP}/blink-sums.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "$RELEASE_TAG" -R "$RELEASE_REPO" --pattern SHA256SUMS.txt --dir "$tmp"
+          mapfile -t matches < <(awk -v target="$dmg" '$2 == target || $2 == "*"target {print $1}' "$tmp/SHA256SUMS.txt")
+          if [[ ${#matches[@]} != 1 || "${matches[0]:-}" != "${digest#sha256:}" ]]; then
+            echo "::error::The DMG digest did not match the published checksum file."
+            exit 1
+          fi
+          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
-          rm -rf /tmp/homebrew-tap
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" /tmp/homebrew-tap
-          cd /tmp/homebrew-tap
+      - name: 检测 Tap 凭据是否配置
+        if: steps.release_asset.outputs.publish == 'true'
+        id: tap_secrets
+        env:
+          PROTON_PASS_PAT: ${{ secrets.PROTON_PASS_PAT }}
+        run: |
+          if [[ -n "${PROTON_PASS_PAT}" ]]; then
+            echo "has_proton_pass=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 从 Proton Pass 加载 Tap 密钥
+        if: steps.tap_secrets.outputs.has_proton_pass == 'true'
+        id: proton_tap
+        continue-on-error: true
+        uses: protonpass/load-secret-action@dcb5cd91e8dd8db6c1fc0603738a26123c7fb75b
+        with:
+          version: '2.2.5'
+          export-env: 'true'
+        env:
+          PROTON_PASS_PERSONAL_ACCESS_TOKEN: ${{ secrets.PROTON_PASS_PAT }}
+          HOMEBREW_TAP_TOKEN: pass://Env/ci/HOMEBREW_TAP_TOKEN
+
+      - name: 更新 Homebrew Tap Cask
+        if: steps.release_asset.outputs.publish == 'true'
+        env:
+          PROTON_RESULT: ${{ steps.proton_tap.outcome }}
+          FALLBACK_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_REPO: ${{ github.repository }}
+          SHA_DMG: ${{ steps.release_asset.outputs.sha256 }}
+          HOMEBREW_TAP_REPO: Skyxim/homebrew-tap
+        run: |
+          set -euo pipefail
+          TAP_TOKEN=""
+          if [[ "${PROTON_RESULT}" == "success" ]]; then
+            TAP_TOKEN="${HOMEBREW_TAP_TOKEN:-}"
+          fi
+          TAP_TOKEN="${TAP_TOKEN:-${FALLBACK_HOMEBREW_TAP_TOKEN:-}}"
+          if [[ -z "$TAP_TOKEN" || "$TAP_TOKEN" == pass://* ]]; then
+            echo "::error::No Homebrew Tap credential. Check the Proton Pass reference and repository fallback."
+            exit 1
+          fi
+          echo "::add-mask::${TAP_TOKEN}"
+          export GH_TOKEN="$TAP_TOKEN"
+          git_with_auth() {
+            git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' "$@"
+          }
+          tmp="$(mktemp -d "${RUNNER_TEMP}/blink-tap.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          git_with_auth clone --branch main "https://github.com/${HOMEBREW_TAP_REPO}.git" "$tmp/tap"
+          cd "$tmp/tap"
 
           mkdir -p Casks
           cat <<EOF > Casks/blink.rb
@@ -354,5 +424,5 @@ jobs:
             echo "Casks/blink.rb is already up to date, skipping commit."
           else
             git commit -m "chore: bump blink to v${RELEASE_VERSION}"
-            git push origin main
+            git_with_auth push origin HEAD:main
           fi
