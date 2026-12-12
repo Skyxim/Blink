@@ -225,27 +225,23 @@ jobs:
           name: Blink ${{ steps.version.outputs.tag_name }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           body: |
             ## 安装与使用说明
 
             - **系统要求**：macOS 26.0 及以上，Apple Silicon（`arm64`）
             - **开源协议**：本项目基于 **GNU General Public License v3.0 (GPLv3)** 协议开源
-            - **签名说明**：开源分发版本采用 ad-hoc 签名（不含 Apple 开发者证书或公证）
+            - **签名说明**：分发包未经过 Apple 公证，请确认安装包来自本发布页。
 
             ### 通过 Homebrew 安装（推荐）
 
             ```bash
-            brew tap skyxim/tap
-            brew install --cask --no-quarantine blink
+            brew install --cask skyxim/tap/blink
             ```
 
             ### 手动下载 DMG 安装
 
-            首次运行若遇到 macOS Gatekeeper 安全提示，可将 `Blink.app` 拖入 `/Applications` 后在终端执行以下命令解除隔离属性：
-
-            ```bash
-            xattr -cr /Applications/Blink.app
-            ```
+            已知限制：打码渲染失败时，复制或导出可能包含未打码内容，请检查最终文件。
 
             下载后可使用 `SHA256SUMS.txt` 校验压缩包完整性：
 
@@ -331,16 +327,13 @@ jobs:
             end
 
             depends_on arch: :arm64
-            depends_on macos: ">= :tahoe"
+            depends_on macos: :tahoe
 
             app "Blink.app"
 
             caveats <<~EOS
-              Blink is open-source software (GPLv3) distributed with ad-hoc signing (not notarized by Apple).
-              If macOS Gatekeeper blocks the first launch, run:
-                xattr -cr /Applications/Blink.app
-              Or reinstall with:
-                brew reinstall --cask --no-quarantine skyxim/tap/blink
+              Blink is open-source software (GPLv3) and is not notarized by Apple.
+              Install only from the official Blink release.
             EOS
 
             zap trash: [
