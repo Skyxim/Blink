@@ -119,7 +119,7 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
         // 新架构优先路径：使用面向小模型的 `rich` 档关系还原投影 + 分组英文 JSON + 容错解析。
-        if let projection = input.richAIProjection ?? input.aiProjection, !projection.slotsByID.isEmpty {
+        if let projection = input.richAIProjection ?? input.aiProjection, projection.hasDecisionContent {
             await executeProjectionDecisions(
                 projection: projection,
                 input: input,
@@ -246,14 +246,15 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
         var failedChunkCount = 0
         for chunk in chunks {
             if Task.isCancelled { return }
-            guard !chunk.slotIDs.isEmpty else { continue }
+            guard !chunk.text.isEmpty else { continue }
 
             let userPrompt = AIProjection.formatUserPrompt(
                 prompt: input.prompt,
                 chunkText: chunk.text,
                 allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
             )
-            let dynamicMaxTokens = min(512, max(decisionMaxOutputTokens, 96 + 8 * chunk.slotIDs.count))
+            let decisionItemCount = chunk.slotIDs.count + chunk.lineIndices.count
+            let dynamicMaxTokens = min(512, max(decisionMaxOutputTokens, 96 + 8 * decisionItemCount))
 
             do {
                 let rawOutput = try await generateText(

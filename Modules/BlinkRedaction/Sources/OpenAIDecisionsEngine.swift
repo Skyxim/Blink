@@ -200,13 +200,29 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
 
     // MARK: - 批量问题构造与校准置信度解析（公开静态方法便于单测直测）
 
-    /// 基于新架构 `AIProjection` 为每个可打码槽位构造带图关系语境的决策问题数组（不含受保护标签与 Tier A 已遮罩项）。
+    /// 基于新架构 `AIProjection` 构造带图关系语境的决策问题数组。
+    ///
+    /// 原始后备行优先进入问题列表：这些行正是结构投影没有覆盖的内容，不能被普通槽位数量挤掉。
+    /// 不含受保护标签与 Tier A 已遮罩项。
     public static func buildQuestions(
         from projection: AIProjection,
         maxQuestions: Int = maxQuestionsPerRequest
     ) -> [DecisionsQuestionItem] {
         var questions: [DecisionsQuestionItem] = []
         let limit = max(1, maxQuestions)
+
+        for lineIndex in projection.rawFallbackLineIndices.sorted() {
+            guard questions.count < limit else { break }
+            let rawLineID = AIInputCompletenessValidator.rawLineID(for: lineIndex)
+            questions.append(
+                DecisionsQuestionItem(
+                    id: "S\(rawLineID)",
+                    type: "choice",
+                    question: "根据打码要求，遗漏 OCR 行 [#\(rawLineID)]（未进入结构投影）应保留还是按哪一敏感类别打码？",
+                    options: choiceOptions
+                )
+            )
+        }
 
         for slotID in projection.slotsByID.keys.sorted() {
             guard questions.count < limit, let slot = projection.slotsByID[slotID] else { break }
@@ -249,13 +265,19 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
             let numericStr = (trimmedID.hasPrefix("S") || trimmedID.hasPrefix("s"))
                 ? String(trimmedID.dropFirst())
                 : trimmedID
-            guard let slotID = Int(numericStr), let slot = projection.slotsByID[slotID] else { continue }
+            guard let slotID = Int(numericStr) else { continue }
+            let slot = projection.slotsByID[slotID]
+            let isSentRawLine = AIInputCompletenessValidator.lineIndex(forRawLineID: slotID)
+                .map(projection.rawFallbackLineIndices.contains) == true
+            guard slot != nil || isSentRawLine else { continue }
 
             let outcome = interpretDecisionOutcome(item)
             switch outcome {
             case let .boolean(shouldRedact, confidence):
                 if shouldRedact {
-                    let cat: SensitiveCategory = (slot.visualKind == .barcode) ? .barcode : .face
+                    let cat: SensitiveCategory = slot.map {
+                        $0.visualKind == .barcode ? .barcode : .face
+                    } ?? .custom
                     slotHits.append(.init(slotID: slotID, category: cat, confidence: confidence))
                 } else if (1.0 - confidence) < 0.25 {
                     keepSlotIDs.append(slotID)
@@ -431,7 +453,7 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
     ) async {
         let projection = input.aiProjection
         let questions: [DecisionsQuestionItem]
-        if let projection, !projection.slotsByID.isEmpty {
+        if let projection, projection.hasDecisionContent {
             questions = Self.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
         } else {
             questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
@@ -460,7 +482,7 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
 
         let apiKey = loadAPIKeySafely()
         let promptText: String
-        if let projection, !projection.slotsByID.isEmpty {
+        if let projection, projection.hasDecisionContent {
             promptText = AIProjection.formatDecisionsPrompt(
                 prompt: input.prompt,
                 chunkText: projection.renderedText,
@@ -525,7 +547,7 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
                 return
             }
 
-            if let projection, !projection.slotsByID.isEmpty {
+            if let projection, projection.hasDecisionContent {
                 let env = try Self.parseProjectionDecisionsResponse(data: data, projection: projection)
                 if !env.isEmpty {
                     continuation.yield(.envelope(env))

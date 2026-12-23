@@ -124,8 +124,8 @@ let blinkApp: Target = .target(
             "ENABLE_HARDENED_RUNTIME": "YES",
             "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
             "PRODUCT_NAME": "Blink",
-            "MARKETING_VERSION": "0.1.0",
-            "CURRENT_PROJECT_VERSION": "1",
+            "MARKETING_VERSION": "0.1.1",
+            "CURRENT_PROJECT_VERSION": "2",
         ]) { _, new in new }
     )
 )

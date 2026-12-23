@@ -30,7 +30,8 @@ public struct VerifiedDecisionResult: Sendable, Equatable {
 }
 
 /// L3–L5 关系感知回查与终局守卫校验器：
-/// - L3：严格校验编号必须落在 `AIProjection.slotsByID`（受保护标签无编号，天然免疫）；
+/// - L3：严格校验编号必须落在 `AIProjection.slotsByID`，或属于当前实际发送过的原始后备行
+///   （受保护标签无编号，天然免疫）；
 /// - L4：`spans.text` 原文交叉校验 + 沿 `ScreenTextGraph` 1 跳邻域修复编号漂移；
 /// - L5：AI `keep` 对 Tier B 预选纠偏 + `LabelGuard` / 地理守卫 / 公共实体守卫 / 类型形态校验 / 60% 面积熔断；
 /// - 通过 `StitchedTextSpan.sourceMap` 自动将跨行逻辑区间反投影为原图 1~N 个精确像素框。
@@ -55,6 +56,7 @@ public enum DecisionVerifier {
         }
 
         let linesByIndex = Dictionary(uniqueKeysWithValues: ocrLines.map { ($0.index, $0) })
+        let sentRawLineIndices = projection.rawFallbackLineIndices
         let source = DetectionSource.semantic(engineID: engineID.rawValue)
         let hasCustomDirective = customDirective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let directiveLower = (customDirective ?? "").lowercased()
@@ -75,7 +77,9 @@ public enum DecisionVerifier {
         let keepSet = Set(envelope.keepSlotIDs)
         for keepID in keepSet {
             guard let slot = projection.slotsByID[keepID] else {
-                discardedSlotIDs.append(keepID)
+                if AIInputCompletenessValidator.lineIndex(forRawLineID: keepID).map(sentRawLineIndices.contains) != true {
+                    discardedSlotIDs.append(keepID)
+                }
                 continue
             }
             if slot.isPreSelectedTierB {
@@ -90,7 +94,10 @@ public enum DecisionVerifier {
         }
 
         // 2. 展开表格列句柄 `columns`（表头永不在 `col.slotIDs` 内）。
-        var combinedSlotHits = envelope.slotHits
+        var combinedSlotHits = envelope.slotHits.filter {
+            AIInputCompletenessValidator.lineIndex(forRawLineID: $0.slotID)
+                .map(sentRawLineIndices.contains) != true
+        }
         for colHit in envelope.columnHits {
             guard let col = projection.columnsByHandle[colHit.handle] else { continue }
             let resolvedCategory: SensitiveCategory = {
@@ -181,10 +188,103 @@ public enum DecisionVerifier {
             }
         }
 
-        // 4. 校验局部子片段命中 `spans`（L4 原文交叉校验 + 图邻域漂移修复 + L5 守卫）。
+        // 4. 处理原始 OCR 后备行整行命中。
+        for hit in envelope.slotHits
+            where AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID)
+                .map(sentRawLineIndices.contains) == true
+        {
+            guard let lineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID),
+                  sentRawLineIndices.contains(lineIndex),
+                  let line = linesByIndex[lineIndex],
+                  passesSemanticGuards(
+                      text: line.text,
+                      category: hit.category,
+                      config: config,
+                      allowGeoOverride: directiveExplicitlyMentionsGeo,
+                      allowBrandOverride: directiveExplicitlyMentionsBrand,
+                      allowPrivateIPOverride: directiveExplicitlyMentionsPrivateIP,
+                      allowPublicIPOverride: directiveExplicitlyMentionsPublicIP
+                  )
+            else {
+                discardedSlotIDs.append(hit.slotID)
+                continue
+            }
+
+            var confidence = hit.confidence
+            if !passesCategoryShapeSanity(text: line.text, category: hit.category) {
+                confidence = min(confidence, thresholdPolicy.autoRedactThreshold - 0.05)
+            }
+            if let suggestion = makeRawLineSuggestion(
+                line: line,
+                category: hit.category,
+                confidence: confidence,
+                source: source,
+                config: config,
+                thresholdPolicy: thresholdPolicy,
+                protected: ruleResult.protectedLabelIndex,
+                linesByIndex: linesByIndex,
+                clipRect: clipRect
+            ), seenIDs.insert(suggestion.id).inserted {
+                suggestions.append(suggestion)
+            }
+        }
+
+        // 5. 校验局部子片段命中 `spans`（L4 原文交叉校验 + 图邻域漂移修复 + L5 守卫）。
         for spanHit in envelope.spanHits {
             let trimmedTarget = spanHit.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedTarget.isEmpty else { continue }
+
+            if let rawLineID = spanHit.slotID,
+               let rawLineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: rawLineID),
+               sentRawLineIndices.contains(rawLineIndex)
+            {
+                guard let line = linesByIndex[rawLineIndex],
+                      let range = TextNormalizer.findAllMatches(
+                          of: trimmedTarget,
+                          in: line.text,
+                          stripWhitespace: false
+                      ).first ?? TextNormalizer.findAllMatches(
+                          of: trimmedTarget,
+                          in: line.text,
+                          stripWhitespace: true
+                      ).first,
+                      passesSemanticGuards(
+                          text: String(line.text[range]),
+                          category: spanHit.category,
+                          config: config,
+                          allowGeoOverride: directiveExplicitlyMentionsGeo,
+                          allowBrandOverride: directiveExplicitlyMentionsBrand,
+                          allowPrivateIPOverride: directiveExplicitlyMentionsPrivateIP,
+                          allowPublicIPOverride: directiveExplicitlyMentionsPublicIP
+                      )
+                else {
+                    discardedSlotIDs.append(rawLineID)
+                    continue
+                }
+
+                let actualMatched = String(line.text[range])
+                var confidence = min(spanHit.confidence, 0.60)
+                if !passesCategoryShapeSanity(text: actualMatched, category: spanHit.category) {
+                    confidence = min(confidence, thresholdPolicy.autoRedactThreshold - 0.05)
+                }
+                let lineSpans = [LineSpan(lineIndex: rawLineIndex, range: range)]
+                if let suggestion = makeTextSuggestion(
+                    lineSpans: lineSpans,
+                    matchedText: actualMatched,
+                    slot: nil,
+                    category: spanHit.category,
+                    confidence: confidence,
+                    source: source,
+                    config: config,
+                    thresholdPolicy: thresholdPolicy,
+                    protected: ruleResult.protectedLabelIndex,
+                    linesByIndex: linesByIndex,
+                    clipRect: clipRect
+                ), seenIDs.insert(suggestion.id).inserted {
+                    suggestions.append(suggestion)
+                }
+                continue
+            }
 
             guard let resolved = locateSpanWithGraphDriftRepair(
                 spanHit: spanHit,
@@ -248,7 +348,7 @@ public enum DecisionVerifier {
             }
         }
 
-        // 5. 60% 大面积涂黑熔断保护（无自定义指令时生效）。
+        // 6. 60% 大面积涂黑熔断保护（无自定义指令时生效）。
         var circuitBreakerTriggered = false
         let clipArea = max(1, clipRect.rect.width * clipRect.rect.height)
         if !hasCustomDirective {
@@ -401,10 +501,37 @@ public enum DecisionVerifier {
 
     // MARK: - 建议生成与多行 sourceMap 反投影
 
+    private static func makeRawLineSuggestion(
+        line: OCRLine,
+        category: SensitiveCategory,
+        confidence: Float,
+        source: DetectionSource,
+        config: RedactionConfig,
+        thresholdPolicy: DecisionThresholdPolicy,
+        protected: ProtectedLabelIndex,
+        linesByIndex: [Int: OCRLine],
+        clipRect: PixelRect
+    ) -> RedactionSuggestion? {
+        let spans = [LineSpan(lineIndex: line.index, range: line.text.startIndex ..< line.text.endIndex)]
+        return makeTextSuggestion(
+            lineSpans: spans,
+            matchedText: line.text,
+            slot: nil,
+            category: category,
+            confidence: confidence,
+            source: source,
+            config: config,
+            thresholdPolicy: thresholdPolicy,
+            protected: protected,
+            linesByIndex: linesByIndex,
+            clipRect: clipRect
+        )
+    }
+
     private static func makeTextSuggestion(
         lineSpans: [LineSpan],
         matchedText: String,
-        slot: AIProjectedSlot,
+        slot: AIProjectedSlot?,
         category: SensitiveCategory,
         confidence: Float,
         source: DetectionSource,
@@ -445,7 +572,7 @@ public enum DecisionVerifier {
 
         let isEnabled = confidence >= thresholdPolicy.autoRedactThreshold
         let baseLabel: String = {
-            if let label = slot.governingLabelText, !label.isEmpty {
+            if let label = slot?.governingLabelText, !label.isEmpty {
                 return label
             }
             return DecisionLabelSynthesizer.shortCategoryName(category)

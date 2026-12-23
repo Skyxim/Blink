@@ -389,7 +389,7 @@ public enum DecisionEnvelopeParser {
     ) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard let idRegex = try? NSRegularExpression(pattern: #"(?:#|\[#|N)?(\d{1,4})\]?"#, options: []),
+        guard let idRegex = try? NSRegularExpression(pattern: #"(?:#|\[#|N)?(\d{1,9})\]?"#, options: []),
               let match = idRegex.firstMatch(in: trimmed, options: [], range: NSRange(trimmed.startIndex ..< trimmed.endIndex, in: trimmed)),
               let idRange = Range(match.range(at: 1), in: trimmed),
               let id = Int(trimmed[idRange])

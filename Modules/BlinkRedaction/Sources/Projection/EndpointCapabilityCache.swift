@@ -24,8 +24,12 @@ public enum EndpointResponseFormatTier: Int, Sendable, Hashable, Comparable {
 public enum EndpointThinkingMode: String, Sendable, Hashable {
     /// 正常请求，不附加思考关闭参数。
     case standard
-    /// 附加 `reasoning_effort: "minimal"`（OpenAI o/gpt-5 及兼容网关）。
-    case reasoningEffortMinimal
+    /// 附加 `reasoning_effort: "low"`（OpenAI o/gpt-5 及兼容网关；该字段目前不接受 `minimal`）。
+    case reasoningEffortLow
+    /// 附加 `reasoning: {"effort": "low"}`（OpenRouter 等网关）。
+    case openRouterReasoningLow
+    /// 附加 `thinking: {"type": "disabled"}`（Anthropic 兼容网关）。
+    case disabledThinking
     /// 附加 `chat_template_kwargs: {"enable_thinking": false}`（vLLM / Qwen3 网关）。
     case chatTemplateDisableThinking
     /// 在用户消息尾部附加 `/no_think`（兼容 Qwen3 / Ollama）。
@@ -71,5 +75,38 @@ public actor EndpointCapabilityCache {
     public func reset() {
         formatTierByKey.removeAll()
         thinkingModeByKey.removeAll()
+        thinkingRejectedModesByKey.removeAll()
     }
+
+    private var thinkingRejectedModesByKey: [Key: Set<EndpointThinkingMode>] = [:]
+
+    /// 返回下一个尚未被端点明确拒绝的思考控制模式；`standard` 永不出现在自动尝试序列中。
+    public func nextThinkingMode(after rejected: EndpointThinkingMode?, for key: Key) -> EndpointThinkingMode? {
+        var rejectedSet = thinkingRejectedModesByKey[key] ?? []
+        if let rejected {
+            rejectedSet.insert(rejected)
+            thinkingRejectedModesByKey[key] = rejectedSet
+        }
+        return Self.negotiationOrder.first { !rejectedSet.contains($0) }
+    }
+
+    /// 端点成功后清空对应拒绝记录，避免旧错误永久污染后续请求。
+    public func markThinkingModeSucceeded(_ mode: EndpointThinkingMode, for key: Key) {
+        thinkingRejectedModesByKey[key] = nil
+        thinkingModeByKey[key] = mode
+    }
+
+    /// 标记某模式已因输出预算耗尽而失败，后续协商直接跳过。
+    public func rejectThinkingMode(_ mode: EndpointThinkingMode, for key: Key) {
+        thinkingRejectedModesByKey[key, default: []].insert(mode)
+    }
+
+    /// 思考控制参数依次降级的固定顺序。
+    public static let negotiationOrder: [EndpointThinkingMode] = [
+        .reasoningEffortLow,
+        .noThinkSuffix,
+        .openRouterReasoningLow,
+        .chatTemplateDisableThinking,
+        .disabledThinking,
+    ]
 }

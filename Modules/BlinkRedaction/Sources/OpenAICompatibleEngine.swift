@@ -145,7 +145,7 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
         // 新架构优先路径：基于纯图关系还原的 `AIProjection` + 英文分组 JSON + 端点逐级协商。
-        if let projection = input.aiProjection, !projection.slotsByID.isEmpty {
+        if let projection = input.aiProjection, projection.hasDecisionContent {
             await executeProjectionDecisions(
                 projection: projection,
                 input: input,
@@ -339,14 +339,14 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                     chunkText: chunk.text,
                     allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
                 )
-                let slotCount = chunk.slotIDs.count
+                let decisionItemCount = chunk.slotIDs.count + chunk.lineIndices.count
                 group.addTask {
                     await self.executeSingleProjectionChunk(
                         url: completionsURL,
                         cacheKey: cacheKey,
                         modelName: modelName,
                         userPrompt: userPrompt,
-                        slotCount: slotCount,
+                        decisionItemCount: decisionItemCount,
                         apiKey: apiKey,
                         timeout: timeout
                     )
@@ -390,15 +390,20 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         cacheKey: EndpointCapabilityCache.Key,
         modelName: String,
         userPrompt: String,
-        slotCount: Int,
+        decisionItemCount: Int,
         apiKey: String?,
         timeout: TimeInterval
     ) async -> DecisionChunkOutcome {
         if Task.isCancelled { return .cancelled }
 
-        let dynamicMaxTokens = min(1024, max(160, 96 + 8 * slotCount))
+        let dynamicMaxTokens = Self.projectionDecisionMaxTokens(
+            decisionItemCount: decisionItemCount
+        )
         var formatTier = await EndpointCapabilityCache.shared.responseFormatTier(for: cacheKey)
         var thinkingMode = await EndpointCapabilityCache.shared.thinkingMode(for: cacheKey)
+        var rejectedThinkingMode: EndpointThinkingMode?
+        var exhaustedThinkingMode: EndpointThinkingMode?
+        var triedStandardThinkingAfterRejection = false
 
         // 逐级协商 response_format（json_schema → json_object → none）并在思考耗尽预算时关闭思考重试 1 次。
         var retriedThinkingExhaustion = false
@@ -427,25 +432,53 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                    !retriedThinkingExhaustion
                 {
                     retriedThinkingExhaustion = true
-                    thinkingMode = (thinkingMode == .standard) ? .noThinkSuffix : .reasoningEffortMinimal
-                    await EndpointCapabilityCache.shared.setThinkingMode(thinkingMode, for: cacheKey)
+                    await EndpointCapabilityCache.shared.rejectThinkingMode(thinkingMode, for: cacheKey)
+                    let candidateMode = await EndpointCapabilityCache.shared.nextThinkingMode(after: nil, for: cacheKey)
+                    guard let candidateMode, candidateMode != thinkingMode else {
+                        return .degraded(.semanticError(message: "思考预算耗尽且无可用的降级模式"))
+                    }
+                    exhaustedThinkingMode = thinkingMode
+                    thinkingMode = candidateMode
+                    await EndpointCapabilityCache.shared.setThinkingMode(candidateMode, for: cacheKey)
                     BlinkLog.redaction.info("openai-compatible exhausted token budget in thinking, retrying with thinking control")
                     continue
                 }
 
                 await EndpointCapabilityCache.shared.setResponseFormatTier(formatTier, for: cacheKey)
+                await EndpointCapabilityCache.shared.markThinkingModeSucceeded(thinkingMode, for: cacheKey)
                 let envelope = DecisionEnvelopeParser.parse(result.content)
                 return .envelope(envelope)
-            } catch let OpenAICompatibleError.httpError(statusCode, _) where statusCode == 400 || statusCode == 422 {
+            } catch let OpenAICompatibleError.httpError(statusCode, message) where statusCode == 400 || statusCode == 422 {
+                let loweredMessage = message.lowercased()
+                let rejectsThinkingParameter = loweredMessage.contains("thinking")
+                    || loweredMessage.contains("reasoning")
+                    || loweredMessage.contains("chat_template_kwargs")
+                let rejectsResponseFormat = loweredMessage.contains("response_format")
+                let shouldNegotiateThinking = thinkingMode != .standard
+                    && (rejectsThinkingParameter || !rejectsResponseFormat)
                 // 优先降级思考控制参数，再逐级降级 response_format。
-                if thinkingMode != .standard && thinkingMode != .noThinkSuffix {
-                    thinkingMode = .noThinkSuffix
-                    await EndpointCapabilityCache.shared.setThinkingMode(thinkingMode, for: cacheKey)
+                if shouldNegotiateThinking,
+                   let nextMode = await EndpointCapabilityCache.shared.nextThinkingMode(after: thinkingMode, for: cacheKey)
+                {
+                    rejectedThinkingMode = thinkingMode
+                    thinkingMode = nextMode
+                    await EndpointCapabilityCache.shared.setThinkingMode(nextMode, for: cacheKey)
                     continue
                 }
-                if let fallbackTier = formatTier.nextFallback {
+                if (formatTier != .none || rejectsResponseFormat),
+                   let fallbackTier = formatTier.nextFallback
+                {
                     formatTier = fallbackTier
                     await EndpointCapabilityCache.shared.setResponseFormatTier(fallbackTier, for: cacheKey)
+                    continue
+                }
+                if thinkingMode != .standard,
+                   rejectedThinkingMode != nil || exhaustedThinkingMode != nil,
+                   !triedStandardThinkingAfterRejection
+                {
+                    triedStandardThinkingAfterRejection = true
+                    thinkingMode = .standard
+                    await EndpointCapabilityCache.shared.setThinkingMode(.standard, for: cacheKey)
                     continue
                 }
                 return .degraded(.semanticError(message: "端点返回 HTTP \(statusCode)"))
@@ -813,33 +846,14 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         thinkingMode: EndpointThinkingMode,
         maxTokens: Int
     ) async throws -> NegotiatedCompletionResult {
-        var payload: [String: Any] = [
-            "model": modelName,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPrompt],
-            ],
-            "temperature": 0,
-            "max_tokens": maxTokens,
-        ]
-
-        switch formatTier {
-        case .jsonSchemaStrict:
-            payload["response_format"] = Self.groupedDecisionsStrictJSONSchemaResponseFormat()
-        case .jsonObject:
-            payload["response_format"] = ["type": "json_object"]
-        case .none:
-            break
-        }
-
-        switch thinkingMode {
-        case .standard, .noThinkSuffix:
-            break
-        case .reasoningEffortMinimal:
-            payload["reasoning_effort"] = "minimal"
-        case .chatTemplateDisableThinking:
-            payload["chat_template_kwargs"] = ["enable_thinking": false]
-        }
+        let payload = Self.makeNegotiatedPayload(
+            modelName: modelName,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            formatTier: formatTier,
+            thinkingMode: thinkingMode,
+            maxTokens: maxTokens
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -873,6 +887,54 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
             finishReason: choice.finishReason,
             hasReasoningContent: hasReasoning
         )
+    }
+
+    /// 构造分组 JSON 决策请求载荷；抽为纯函数以便验证思考控制参数不会再次发错。
+    static func makeNegotiatedPayload(
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        formatTier: EndpointResponseFormatTier,
+        thinkingMode: EndpointThinkingMode,
+        maxTokens: Int
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
+            "model": modelName,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt],
+            ],
+            "temperature": 0,
+            "max_tokens": maxTokens,
+        ]
+
+        switch formatTier {
+        case .jsonSchemaStrict:
+            payload["response_format"] = Self.groupedDecisionsStrictJSONSchemaResponseFormat()
+        case .jsonObject:
+            payload["response_format"] = ["type": "json_object"]
+        case .none:
+            break
+        }
+
+        switch thinkingMode {
+        case .standard, .noThinkSuffix:
+            break
+        case .reasoningEffortLow:
+            payload["reasoning_effort"] = "low"
+        case .openRouterReasoningLow:
+            payload["reasoning"] = ["effort": "low"]
+        case .disabledThinking:
+            payload["thinking"] = ["type": "disabled"]
+        case .chatTemplateDisableThinking:
+            payload["chat_template_kwargs"] = ["enable_thinking": false]
+        }
+        return payload
+    }
+
+    /// 输出预算同时计入普通槽位与原始后备行，避免仅含遗漏行的分块被过度截断。
+    static func projectionDecisionMaxTokens(decisionItemCount: Int) -> Int {
+        min(1024, max(160, 96 + 8 * max(0, decisionItemCount)))
     }
 
     /// 构造 OpenAI Structured Outputs `strict: true` 的分组 JSON Schema。

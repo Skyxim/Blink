@@ -130,6 +130,17 @@ public struct AIProjection: Sendable {
     public let renderedText: String
     /// 按空间分区构建的段落块列表（用于按预算安全切分）。
     public let sections: [RenderedSection]
+    /// 已实际进入结构投影或已由本机安全遮罩表示的 OCR 行。
+    public let representedLineIndices: Set<Int>
+    /// 空间关系投影未覆盖的 OCR 行底稿；模型可据此补看被关系归类遗漏的文本。
+    public let rawFallbackText: String?
+    /// 当前投影实际暴露给模型的原始后备行号（不含 Tier A 已遮罩行）。
+    public let rawFallbackLineIndices: Set<Int>
+
+    /// 是否仍有任何可由模型判断的内容（普通槽位或原始后备行）。
+    public var hasDecisionContent: Bool {
+        !slotsByID.isEmpty || !rawFallbackLineIndices.isEmpty
+    }
 
     public struct RenderedSection: Sendable, Hashable {
         public let clusterID: Int
@@ -161,6 +172,8 @@ public struct AIProjection: Sendable {
       internal_host 公网IP或主机 / organization 非公开组织或群名 / face_or_qr 头像人脸二维码 / other 其他
     - 若某编号是一段较长正文且仅其中局部敏感，写入 spans：[{"id":编号,"text":"原文片段","type":类别}]
     - 表格整列数据都敏感时可写 columns：["c3"]（表头永不打码）。
+    - 出现「遗漏 OCR 行」区块时，`[#100000+n]` 是未进入结构投影的原始行编号，不是普通槽位。
+    - 原始行整行敏感时可把该编号写入对应类别；仅局部敏感时必须写入 spans：[{"id":原始行编号,"text":"原文片段","type":类别}]。
     - 国家、省、州、城市等宏观地名单独出现时不打码；知名公开品牌/软件名默认不打码；仅含街道门牌的完整住址算 address。
     - 聊天软件截图中：左侧会话列表的联系人/群名（通常在时间左侧）、消息气泡上方的发言人姓名/昵称、@提及，以及引用回复或消息预览前缀（如「昵称：内容」）均属于 person_name 或 organization；无论昵称是否像常规真名（如网名、代号、英文/拼音/短语昵称），只要处于发言人或联系人位置就必须打码。
     - IP 地址默认仅对公网 IP 打码；内网/私网 IP（如 192.168.x.x、10.x.x.x、172.16-31.x.x）、回环（127.0.0.1）与公共 DNS 除非用户明确要求否则不打码。
@@ -180,6 +193,7 @@ public struct AIProjection: Sendable {
     public static let decisionsGuidance: String = """
     判别规则：
     - [#n] 或 [#n*] 为可打码槽位（* 仅表示本机已预选，若确实敏感仍应选对应敏感类别，切勿误选 keep）。
+    - 出现「遗漏 OCR 行」区块时，[#100000+n] 是未进入结构投影的原始行编号；整行敏感时仍需按对应敏感类别作答。
     - 聊天截图中：左侧会话列表联系人/群名（位于时间左侧）、消息气泡上方的发言人姓名/昵称、@提及、以及引用回复前缀（如「昵称：消息」）均属于 personName 或 organization，无论昵称是否像常规真名都应打码。
     - 孤立国家/省/城市、知名公开品牌/软件名、时间戳、界面按钮与默认关闭的内网 IP（192.168.x.x / 10.x.x.x / 127.0.0.1）保持 keep。
     """
@@ -228,11 +242,11 @@ public struct AIProjection: Sendable {
     /// 按最大 Token 预算将投影切分为一个或多个块（尽量保持每个空间分区完整）。
     public func makeChunks(maxTokensPerChunk: Int) -> [AIProjectionChunk] {
         let budget = max(256, maxTokensPerChunk)
-        guard !sections.isEmpty else { return [] }
+        guard !sections.isEmpty || !(rawFallbackText?.isEmpty ?? true) else { return [] }
 
-        if SemanticChunker.estimateTokenCount(renderedText) <= budget {
+        if !sections.isEmpty, SemanticChunker.estimateTokenCount(renderedText) <= budget {
             let allSlotIDs = sections.flatMap(\.slotIDs)
-            let allLines = Array(Set(sections.flatMap(\.lineIndices))).sorted()
+            let allLines = representedLineIndices.union(rawFallbackLineIndices).sorted()
             return [AIProjectionChunk(text: renderedText, slotIDs: allSlotIDs, lineIndices: allLines)]
         }
 
@@ -310,7 +324,85 @@ public struct AIProjection: Sendable {
             }
         }
         flush()
+        if let rawFallbackText, !rawFallbackText.isEmpty {
+            appendRawFallbackChunks(rawFallbackText, budget: budget, into: &chunks)
+        }
         return chunks
+    }
+
+    private func appendRawFallbackChunks(
+        _ rawText: String,
+        budget: Int,
+        into chunks: inout [AIProjectionChunk]
+    ) {
+        let lines = rawText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !lines.isEmpty else { return }
+
+        var current: [String] = [AIInputCompletenessValidator.rawFallbackSectionTitle]
+        var currentTokens = SemanticChunker.estimateTokenCount(AIInputCompletenessValidator.rawFallbackSectionTitle)
+
+        func flush() {
+            guard current.count > 1 else { return }
+            let text = current.joined(separator: "\n")
+            let lineIndices = current.dropFirst().compactMap { line in
+                Self.extractLeadingLineID(line).flatMap(AIInputCompletenessValidator.lineIndex(forRawLineID:))
+            }.sorted()
+            chunks.append(AIProjectionChunk(text: text, slotIDs: [], lineIndices: lineIndices))
+            current = [AIInputCompletenessValidator.rawFallbackSectionTitle]
+            currentTokens = SemanticChunker.estimateTokenCount(AIInputCompletenessValidator.rawFallbackSectionTitle)
+        }
+
+        for line in lines {
+            let tokens = SemanticChunker.estimateTokenCount(line)
+            if current.count > 1, currentTokens + tokens > budget {
+                flush()
+            }
+            if tokens > budget {
+                // 超长单行按字符窗口拆分，避免原始底稿本身被截断。
+                let rawLineID = Self.extractLeadingLineID(line)
+                let index = rawLineID.flatMap(AIInputCompletenessValidator.lineIndex(forRawLineID:)) ?? -1
+                let content = Self.stripLeadingLineID(line)
+                let segments = SemanticChunker.splitOversizedLine(
+                    NumberedLine(index: max(0, index), text: content),
+                    maxTokens: budget
+                )
+                for segment in segments {
+                    chunks.append(
+                        AIProjectionChunk(
+                            text: "[#\(rawLineID ?? AIInputCompletenessValidator.rawLineID(for: segment.index))] \(segment.text)",
+                            slotIDs: [],
+                            lineIndices: index >= 0 ? [index] : []
+                        )
+                    )
+                }
+            } else {
+                current.append(line)
+                currentTokens += tokens
+            }
+        }
+        flush()
+    }
+
+    private static func extractLeadingLineID(_ line: String) -> Int? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("[#"),
+              let contentStart = trimmed.index(trimmed.startIndex, offsetBy: 2, limitedBy: trimmed.endIndex),
+              let closing = trimmed.firstIndex(of: "]"),
+              closing > contentStart
+        else {
+            return nil
+        }
+        return Int(trimmed[contentStart ..< closing])
+    }
+
+    private static func stripLeadingLineID(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("[#"),
+              let closing = trimmed.firstIndex(of: "]")
+        else {
+            return trimmed
+        }
+        return String(trimmed[trimmed.index(after: closing)...]).trimmingCharacters(in: .whitespaces)
     }
 
     /// 为 Decisions API 生成带图关系语境的单槽位问题描述。
@@ -338,7 +430,8 @@ public struct AIProjection: Sendable {
         ocrLines: [OCRLine],
         visualDetections: [VisualDetection],
         density: AIProjectionDensity = .compact,
-        activeFastSuggestionIDs: Set<SuggestionID>? = nil
+        activeFastSuggestionIDs: Set<SuggestionID>? = nil,
+        includeRawFallbackWhenIncomplete: Bool = true
     ) -> AIProjection {
         let linesByIndex = Dictionary(uniqueKeysWithValues: ocrLines.map { ($0.index, $0) })
 
@@ -496,6 +589,19 @@ public struct AIProjection: Sendable {
         // 2. 按空间分区还原自然语义 Markdown 文本。
         var sections: [RenderedSection] = []
         var renderedNodeHeads: Set<GraphNodeID> = []
+        var representedLineIndices: Set<Int> = []
+
+        func markRepresented(headID: GraphNodeID) {
+            if let span = ruleResult.stitchedSpansByHeadID[headID] {
+                representedLineIndices.formUnion(
+                    span.nodeIDs.compactMap { graph.nodes[$0]?.textFragment?.lineIndex }
+                )
+                return
+            }
+            if let lineIndex = graph.nodes[headID]?.textFragment?.lineIndex {
+                representedLineIndices.insert(lineIndex)
+            }
+        }
 
         for cluster in graph.clusters {
             var linesOut: [String] = ["## 区块 \(cluster.id)"]
@@ -528,6 +634,7 @@ public struct AIProjection: Sendable {
                                 let cellID = col.cellHeadNodeIDs[rowIdx]
                                 let headID = ruleResult.annotationsByNodeID[cellID]?.stitchedHeadID ?? cellID
                                 tableConsumedNodes.insert(headID)
+                                markRepresented(headID: headID)
                                 cells.append(renderValueToken(
                                     headID: headID,
                                     slotsByID: slotsByID,
@@ -552,6 +659,7 @@ public struct AIProjection: Sendable {
                             let cellID = col.cellHeadNodeIDs[rowIdx]
                             let headID = ruleResult.annotationsByNodeID[cellID]?.stitchedHeadID ?? cellID
                             tableConsumedNodes.insert(headID)
+                            markRepresented(headID: headID)
                             let valStr = renderValueToken(
                                 headID: headID,
                                 slotsByID: slotsByID,
@@ -571,6 +679,7 @@ public struct AIProjection: Sendable {
 
                 for col in tableGroup {
                     tableConsumedNodes.insert(col.headerNodeID)
+                    markRepresented(headID: col.headerNodeID)
                 }
             }
 
@@ -598,6 +707,8 @@ public struct AIProjection: Sendable {
                     {
                         renderedNodeHeads.insert(nodeID)
                         renderedNodeHeads.insert(targetHeadID)
+                        markRepresented(headID: nodeID)
+                        markRepresented(headID: targetHeadID)
                         let labelTitle = cleanLabelDisplay(graph.nodes[nodeID]?.text ?? "")
                         let valueToken = renderValueToken(
                             headID: targetHeadID,
@@ -625,6 +736,7 @@ public struct AIProjection: Sendable {
                     }
 
                     renderedNodeHeads.insert(nodeID)
+                    markRepresented(headID: nodeID)
 
                     // 情形 3：视觉节点（人脸/头像/二维码）。
                     if let node = graph.nodes[nodeID], node.isVisual {
@@ -675,13 +787,31 @@ public struct AIProjection: Sendable {
         }
 
         let fullRendered = sections.map(\.text).joined(separator: "\n\n")
+        let tierALineIndices = Set(ruleResult.tierAMatches.flatMap { $0.spans.map(\.lineIndex) })
+        let safelyCoveredLineIndices = representedLineIndices.union(tierALineIndices)
+        let rawFallbackLineIndices = includeRawFallbackWhenIncomplete
+            ? Set(ocrLines.map(\.index)).subtracting(safelyCoveredLineIndices)
+            : []
+        let rawFallbackText = !rawFallbackLineIndices.isEmpty
+            ? AIInputCompletenessValidator.rawLinesText(
+                lineIndices: rawFallbackLineIndices.sorted(),
+                ocrLines: ocrLines
+            )
+            : nil
+        let finalRenderedText: String = {
+            guard let rawFallbackText, !rawFallbackText.isEmpty else { return fullRendered }
+            return "\(fullRendered)\n\n\(AIInputCompletenessValidator.rawFallbackSectionTitle)\n\(rawFallbackText)"
+        }()
         return AIProjection(
             density: density,
             slotsByID: slotsByID,
             slotIDByHeadNodeID: slotIDByHeadNodeID,
             columnsByHandle: columnsByHandle,
-            renderedText: fullRendered,
-            sections: sections
+            renderedText: finalRenderedText,
+            sections: sections,
+            representedLineIndices: safelyCoveredLineIndices,
+            rawFallbackText: rawFallbackText,
+            rawFallbackLineIndices: rawFallbackLineIndices
         )
     }
 
@@ -886,7 +1016,11 @@ public struct AIProjection: Sendable {
         var ids: [Int] = []
         var seen: Set<Int> = []
         for match in regex.matches(in: text, options: [], range: nsRange) {
-            if let r = Range(match.range(at: 1), in: text), let id = Int(text[r]), seen.insert(id).inserted {
+            if let r = Range(match.range(at: 1), in: text),
+               let id = Int(text[r]),
+               id < AIInputCompletenessValidator.rawLineIDBase,
+               seen.insert(id).inserted
+            {
                 ids.append(id)
             }
         }

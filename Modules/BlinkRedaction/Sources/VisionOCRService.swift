@@ -161,8 +161,19 @@ enum ImageCropUtility {
 public struct VisionOCRService: OCRService, Sendable {
     public let recognitionLevel: RecognizeTextRequest.RecognitionLevel
 
+    /// 目标最小字形高度（像素）。Vision 默认阈值约为图高的 3.1%，在整屏截图上会把常见小字直接过滤掉。
+    static let targetMinimumGlyphHeightPixels: CGFloat = 8
+    static let minimumTextHeightFractionRange: ClosedRange<CGFloat> = 0.0025 ... 0.03
+
     public init(recognitionLevel: RecognizeTextRequest.RecognitionLevel = .accurate) {
         self.recognitionLevel = recognitionLevel
+    }
+
+    /// 按识别图高度换算最小文本高度比例，兼顾小字召回与大图中的噪声过滤。
+    static func minimumTextHeightFraction(for imageHeight: CGFloat) -> Float {
+        guard imageHeight > 0 else { return 0.006 }
+        let raw = targetMinimumGlyphHeightPixels / imageHeight
+        return Float(min(max(raw, minimumTextHeightFractionRange.lowerBound), minimumTextHeightFractionRange.upperBound))
     }
 
     public func recognize(
@@ -181,6 +192,9 @@ public struct VisionOCRService: OCRService, Sendable {
         var request = RecognizeTextRequest()
         request.recognitionLevel = recognitionLevel
         request.usesLanguageCorrection = usesLanguageCorrection
+        request.minimumTextHeightFraction = Self.minimumTextHeightFraction(
+            for: CGFloat(prepared.recognitionImage.height)
+        )
         if languages.isEmpty {
             request.automaticallyDetectsLanguage = true
         } else {
@@ -208,7 +222,7 @@ public struct VisionOCRService: OCRService, Sendable {
         rawItems.reserveCapacity(observations.count)
 
         for observation in observations {
-            guard let candidate = observation.topCandidates(1).first else {
+            guard let candidate = Self.bestCandidate(in: observation) else {
                 continue
             }
             let text = candidate.string
@@ -262,6 +276,29 @@ public struct VisionOCRService: OCRService, Sendable {
 
         BlinkLog.redaction.debug("vision ocr finished with \(lines.count) lines")
         return OCRResult(imageSize: fullSize, lines: lines)
+    }
+
+    /// 在少量候选中选择「置信度 × 字符合法性」更高者，避免小字号下的首候选空串或明显乱码直接丢行。
+    static func bestCandidate(
+        in observation: RecognizedTextObservation
+    ) -> RecognizedText? {
+        let candidates = observation.topCandidates(3)
+        guard !candidates.isEmpty else { return nil }
+
+        var best: RecognizedText?
+        var bestScore = -Float.greatestFiniteMagnitude
+        for candidate in candidates {
+            let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let replacementPenalty = Float(trimmed.filter { $0 == "\u{FFFD}" }.count) * 0.35
+            let symbolPenalty: Float = trimmed.allSatisfy { !$0.isLetter && !$0.isNumber } ? 0.25 : 0
+            let score = candidate.confidence - replacementPenalty - symbolPenalty
+            if score > bestScore {
+                bestScore = score
+                best = candidate
+            }
+        }
+        return best
     }
 
     public func recognizePlainText(

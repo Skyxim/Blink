@@ -17,7 +17,7 @@ usage() {
 用法: scripts/package-dmg.sh [选项]
 
 选项:
-  --version <ver>         指定产物版本号（默认从当前 Git tag 提取，或回退为 0.1.0）
+  --version <ver>         指定产物版本号（默认从当前 Git tag 提取，或回退为 0.1.1）
   --output-dir <dir>      指定输出目录（默认: dist）
   --app-path <path>       指定已构建的 Blink.app 路径（未指定时自动执行 Release 构建）
   --sign-identity <name>  指定签名身份（默认 "-" 即无证书 ad-hoc；传入自签名证书 CN 如 "Blink Local CodeSign" 可固定签名身份，持久化 Keychain 与 TCC 权限）
@@ -70,7 +70,7 @@ if [[ -z "$VERSION" ]]; then
         TAG_VER="$(git -C "$REPO_ROOT" describe --tags --exact-match 2>/dev/null || true)"
         VERSION="${TAG_VER#v}"
     fi
-    VERSION="${VERSION:-0.1.0}"
+    VERSION="${VERSION:-0.1.1}"
 fi
 
 # 规范化输出目录为绝对路径

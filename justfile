@@ -48,7 +48,7 @@ test: generate
         CODE_SIGNING_REQUIRED=NO
 
 # 构建并打包无证书 DMG 与 SHA256SUMS
-package version="0.1.0" output_dir="dist":
+package version="0.1.1" output_dir="dist":
     ./scripts/package-dmg.sh --version "{{version}}" --output-dir "{{output_dir}}"
 
 # 在本机登录钥匙串创建个人自签名代码签名证书（避免本地替换 App 时重复授权 TCC）
@@ -56,7 +56,7 @@ setup-local-sign identity="Blink Local CodeSign":
     ./scripts/setup-local-codesign.sh "{{identity}}"
 
 # 使用本机自签名证书构建并打包（替换 /Applications/Blink.app 时保留录屏与辅助功能权限）
-package-local version="0.1.0" output_dir="dist" identity="Blink Local CodeSign":
+package-local version="0.1.1" output_dir="dist" identity="Blink Local CodeSign":
     ./scripts/package-dmg.sh --version "{{version}}" --output-dir "{{output_dir}}" --sign-identity "{{identity}}"
 
 # 清理生成工程、构建缓存与打包产物

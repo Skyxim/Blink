@@ -425,7 +425,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
         // 新架构优先路径：基于纯图关系还原的 `AIProjection` + 强类型分组 `@Generable`。
-        if let projection = input.richAIProjection ?? input.aiProjection, !projection.slotsByID.isEmpty {
+        if let projection = input.richAIProjection ?? input.aiProjection, projection.hasDecisionContent {
             await executeProjectionDecisions(
                 projection: projection,
                 compactFallback: input.aiProjection,

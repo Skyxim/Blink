@@ -433,7 +433,8 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                 ocrLines: ocrLines,
                 visualDetections: visualDetections,
                 density: .compact,
-                activeFastSuggestionIDs: activeFastIDs
+                activeFastSuggestionIDs: activeFastIDs,
+                includeRawFallbackWhenIncomplete: true
             )
             richAIProjection = AIProjection.build(
                 graph: textGraph,
@@ -441,7 +442,8 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                 ocrLines: ocrLines,
                 visualDetections: visualDetections,
                 density: .rich,
-                activeFastSuggestionIDs: activeFastIDs
+                activeFastSuggestionIDs: activeFastIDs,
+                includeRawFallbackWhenIncomplete: true
             )
         } else {
             compactAIProjection = nil
@@ -631,8 +633,8 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         skippedLineIndices: inout Set<Int>,
         continuation: AsyncThrowingStream<RedactionEvent, Error>.Continuation
     ) async {
-        let hasProjectionSlots = !(decisionInput.aiProjection?.slotsByID.isEmpty ?? true)
-        guard hasProjectionSlots || !decisionInput.sceneGraph.candidatesByID.isEmpty else {
+        let hasProjectionContent = decisionInput.aiProjection?.hasDecisionContent ?? false
+        guard hasProjectionContent || !decisionInput.sceneGraph.candidatesByID.isEmpty else {
             BlinkLog.redaction.debug("skipped semantic decision inference: graph has no candidate slots")
             return
         }
@@ -696,7 +698,12 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                     // 3. 对 AI 确认的高置信人名/机构执行同屏实体一致性传播（经 LabelGuard 保护）。
                     var propagationSeeds: [EntityPropagationPass.ConfirmedEntity] = []
                     for hit in envelope.slotHits where hit.category == .personName || hit.category == .organization {
-                        if let slot = projection.slotsByID[hit.slotID],
+                        if let lineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID),
+                           projection.rawFallbackLineIndices.contains(lineIndex),
+                           let line = ocrLines.first(where: { $0.index == lineIndex })
+                        {
+                            propagationSeeds.append(.init(text: line.text, category: hit.category))
+                        } else if let slot = projection.slotsByID[hit.slotID],
                            let text = slot.stitchedSpan?.logicalText
                         {
                             propagationSeeds.append(.init(text: text, category: hit.category))

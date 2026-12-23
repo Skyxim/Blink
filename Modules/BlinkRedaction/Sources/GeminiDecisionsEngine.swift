@@ -153,7 +153,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
     ) async {
         let projection = input.aiProjection
         let questions: [DecisionsQuestionItem]
-        if let projection, !projection.slotsByID.isEmpty {
+        if let projection, projection.hasDecisionContent {
             questions = OpenAIDecisionsEngine.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
         } else {
             questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
@@ -182,7 +182,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
 
         let apiKey = loadAPIKeySafely()
         let promptText: String
-        if let projection, !projection.slotsByID.isEmpty {
+        if let projection, projection.hasDecisionContent {
             promptText = AIProjection.formatDecisionsPrompt(
                 prompt: input.prompt,
                 chunkText: projection.renderedText,
@@ -257,7 +257,7 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
                 return
             }
 
-            if let projection, !projection.slotsByID.isEmpty {
+            if let projection, projection.hasDecisionContent {
                 let env = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(data: data, projection: projection)
                 if !env.isEmpty {
                     continuation.yield(.envelope(env))
