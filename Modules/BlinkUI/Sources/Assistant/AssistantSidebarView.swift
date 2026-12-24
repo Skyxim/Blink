@@ -536,24 +536,48 @@ struct AssistantSidebarView: View {
                 }
 
                 Button {
-                    BlinkExportHelper.copyTextToPasteboard(session.editableOCRText)
+                    BlinkExportHelper.copyTextToPasteboard(session.selectedOCRText)
                     copiedOCRFeedback = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                         copiedOCRFeedback = false
                     }
                 } label: {
                     Label(
-                        copiedOCRFeedback ? "已复制" : "复制全文",
+                        copiedOCRFeedback ? "已复制" : "复制所选（\(session.selectedOCRBlockIDs.count)）",
                         systemImage: copiedOCRFeedback ? "checkmark" : "doc.on.doc"
                     )
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(copiedOCRFeedback ? Color(nsColor: BlinkColor.readyGreen) : .accentColor)
-                .disabled(session.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(session.selectedOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            if session.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !session.isRunningOCR {
+            if !session.ocrBlocks.isEmpty {
+                HStack(spacing: 6) {
+                    Button("全选") {
+                        session.selectAllOCRBlocks()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.accentColor)
+
+                    Button("清空") {
+                        session.deselectAllOCRBlocks()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.accentColor)
+
+                    Spacer()
+
+                    Text("点击块可切换是否复制")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if session.ocrBlocks.isEmpty, !session.isRunningOCR {
                 VStack(spacing: 10) {
                     Spacer()
                     Image(systemName: "doc.text.viewfinder")
@@ -571,20 +595,59 @@ struct AssistantSidebarView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TextEditor(text: $session.editableOCRText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .lineSpacing(3)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
-                            .fill(Color(nsColor: .textBackgroundColor).opacity(0.75))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                    )
-                    .frame(maxHeight: .infinity)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(session.ocrBlocks) { block in
+                            Button {
+                                session.toggleOCRBlock(block.id)
+                            } label: {
+                                HStack(alignment: .top, spacing: 7) {
+                                    Image(
+                                        systemName: session.isOCRBlockSelected(block.id)
+                                            ? "checkmark.square.fill"
+                                            : "square"
+                                    )
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(
+                                        session.isOCRBlockSelected(block.id)
+                                            ? Color.accentColor
+                                            : Color.secondary
+                                    )
+                                    .padding(.top, 1)
+
+                                    Text(block.text)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
+                                        .fill(
+                                            session.isOCRBlockSelected(block.id)
+                                                ? Color.accentColor.opacity(0.08)
+                                                : Color.primary.opacity(0.035)
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                }
+                .padding(6)
+                .background(
+                    RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor).opacity(0.75))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: BlinkRadius.control, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                )
+                .frame(maxHeight: .infinity)
             }
         }
         .padding(12)
@@ -601,10 +664,10 @@ struct AssistantSidebarView: View {
     }
 
     private var ocrStatsSummary: String {
-        let trimmed = session.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "共 0 行 · 0 字" }
-        let lines = session.editableOCRText.components(separatedBy: .newlines).filter { !$0.isEmpty }.count
-        return "共 \(lines) 行 · \(trimmed.count) 字"
+        let total = session.ocrBlocks.count
+        let selected = session.selectedOCRBlockIDs.count
+        let chars = session.selectedOCRText.trimmingCharacters(in: .whitespacesAndNewlines).count
+        return "\(total) 块 · 已选 \(selected) · \(chars) 字"
     }
 
     private func categoryBadgeTint(for suggestion: RedactionSuggestion) -> Color {

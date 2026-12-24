@@ -21,6 +21,10 @@ public final class RedactionSessionModel {
 
     /// 最近一次 OCR 识别结构化结果。
     public private(set) var ocrResult: OCRResult?
+    /// 最近一次 OCR 的文本块，供侧栏逐块勾选与复制。
+    public private(set) var ocrBlocks: [OCRTextBlock] = []
+    /// 当前勾选的 OCR 文本块 ID。
+    public private(set) var selectedOCRBlockIDs: Set<Int> = []
     /// 供右侧栏校对编辑与一键复制的 OCR 文本。
     public var editableOCRText: String = ""
 
@@ -83,6 +87,8 @@ public final class RedactionSessionModel {
         self.presetStore = presetStore
         self.semanticRouter = semanticRouter
         self.ocrResult = initialOCR
+        self.ocrBlocks = initialOCR?.blocks ?? []
+        self.selectedOCRBlockIDs = Set(self.ocrBlocks.map(\.id))
         self.editableOCRText = initialOCR?.plainText ?? ""
         self.selectedPresetID = initialPresetID ?? settingsStore.settings.selectedPresetID ?? presetStore.presets.first?.id
         self.customDirective = initialDirective ?? ""
@@ -214,10 +220,7 @@ public final class RedactionSessionModel {
 
                     switch event {
                     case let .ocrCompleted(result):
-                        self.ocrResult = result
-                        if self.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.editableOCRText = result.plainText
-                        }
+                        self.syncOCRResult(result)
                         self.stageMessage = config.enableSemanticAI ? "OCR 完成，AI 语义分析中…" : "OCR 与规则检测完成"
 
                     case let .suggestions(batch, stage):
@@ -279,7 +282,7 @@ public final class RedactionSessionModel {
         }
     }
 
-    /// 独立执行纯文本 OCR（当尚未运行 OCR 时供用户手动提取文本）。
+    /// 独立执行结构化 OCR，供 OCR 页签按块选择与复制。
     public func runOCR() {
         activeOCRTask?.cancel()
         isRunningOCR = true
@@ -292,19 +295,20 @@ public final class RedactionSessionModel {
             guard let self else { return }
             defer { self.isRunningOCR = false }
             do {
-                let text: String
+                let result: OCRResult
                 if let defaultPipeline = pipelineRef as? DefaultRedactionPipeline {
-                    text = try await defaultPipeline.recognizePlainText(in: image, cropRect: cropRect)
+                    result = try await defaultPipeline.recognize(in: image, cropRect: cropRect)
                 } else {
-                    text = try await VisionOCRService().recognizePlainText(
+                    result = try await VisionOCRService().recognize(
                         in: image,
                         cropRect: cropRect,
-                        languages: ["zh-Hans", "zh-Hant", "en-US"]
+                        languages: ["zh-Hans", "zh-Hant", "en-US"],
+                        usesLanguageCorrection: true
                     )
                 }
                 guard !Task.isCancelled else { return }
-                self.editableOCRText = text
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.syncOCRResult(result)
+                if self.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.stageMessage = "未识别到文字"
                 } else {
                     self.stageMessage = "文字识别完成"
@@ -316,6 +320,47 @@ public final class RedactionSessionModel {
                 self.degradeMessages.append("文字识别失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    /// 当前勾选块按 OCR 阅读顺序拼接后的文本。
+    public var selectedOCRText: String {
+        ocrBlocks
+            .filter { selectedOCRBlockIDs.contains($0.id) }
+            .map(\.text)
+            .joined(separator: "\n")
+    }
+
+    /// 同步 OCR 结果到块列表与正文编辑区；新结果默认全选。
+    private func syncOCRResult(_ result: OCRResult) {
+        ocrResult = result
+        ocrBlocks = result.blocks
+        selectedOCRBlockIDs = Set(ocrBlocks.map(\.id))
+        editableOCRText = result.plainText
+    }
+
+    /// 切换单个 OCR 块的勾选状态。
+    public func toggleOCRBlock(_ blockID: Int) {
+        guard ocrBlocks.contains(where: { $0.id == blockID }) else { return }
+        if selectedOCRBlockIDs.contains(blockID) {
+            selectedOCRBlockIDs.remove(blockID)
+        } else {
+            selectedOCRBlockIDs.insert(blockID)
+        }
+    }
+
+    /// 查询指定 OCR 块是否处于勾选状态。
+    public func isOCRBlockSelected(_ blockID: Int) -> Bool {
+        selectedOCRBlockIDs.contains(blockID)
+    }
+
+    /// 勾选全部 OCR 块。
+    public func selectAllOCRBlocks() {
+        selectedOCRBlockIDs = Set(ocrBlocks.map(\.id))
+    }
+
+    /// 清空 OCR 块勾选。
+    public func deselectAllOCRBlocks() {
+        selectedOCRBlockIDs.removeAll()
     }
 
     /// 切换指定建议的打码启用状态（经由 `DocumentEdit` 写入，支持撤销且跨重跑保留）。

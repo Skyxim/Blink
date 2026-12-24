@@ -46,6 +46,38 @@ struct AIInputCompletenessTests {
         #expect(fraction * 2880 <= 8.1)
     }
 
+    @Test("OCR 结果按识别行生成可独立选择的块并保持阅读顺序")
+    func ocrResultBuildsSelectableBlocks() {
+        let lines = [
+            OCRLine(
+                index: 0,
+                text: "白行",
+                bounds: PixelRect(x: 18, y: 42, width: 30, height: 12)
+            ),
+            OCRLine(
+                index: 1,
+                text: "江宇玲",
+                bounds: PixelRect(x: 18, y: 64, width: 42, height: 14)
+            ),
+        ]
+        let result = OCRResult(imageSize: CGSize(width: 636, height: 526), lines: lines)
+
+        #expect(result.blocks.count == 2)
+        #expect(result.blocks.map(\.id) == [0, 1])
+        #expect(result.blocks.map(\.index) == [0, 1])
+        #expect(result.blocks.map(\.text) == ["白行", "江宇玲"])
+        #expect(result.blocks.map(\.lineIndices) == [[0], [1]])
+        #expect(result.blocks.map(\.bounds) == lines.map(\.bounds))
+        #expect(result.plainText == "白行\n江宇玲")
+    }
+
+    @Test("空 OCR 结果不生成可选块")
+    func emptyOCRResultHasNoBlocks() {
+        let result = OCRResult(imageSize: fullSize, lines: [])
+        #expect(result.blocks.isEmpty)
+        #expect(result.plainText.isEmpty)
+    }
+
     @Test("遗漏 OCR 行使用保留编号，不占用普通槽位号且不重复已渲染行")
     func omittedOCRLinesUseReservedIDs() {
         let lines = [

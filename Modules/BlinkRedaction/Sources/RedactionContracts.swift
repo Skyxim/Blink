@@ -144,6 +144,29 @@ public struct OCRLine: Sendable, Hashable {
     }
 }
 
+/// 可独立选择的 OCR 文本块；`bounds` 为整张定格图上的规范像素区域。
+public struct OCRTextBlock: Sendable, Hashable, Identifiable {
+    public let id: Int
+    public let index: Int
+    public let text: String
+    public let lineIndices: [Int]
+    public let bounds: PixelRect
+
+    public init(
+        id: Int,
+        index: Int,
+        text: String,
+        lineIndices: [Int],
+        bounds: PixelRect
+    ) {
+        self.id = id
+        self.index = index
+        self.text = text
+        self.lineIndices = lineIndices
+        self.bounds = bounds
+    }
+}
+
 /// 整次 OCR 识别输出。
 public struct OCRResult: Sendable, Hashable {
     public let imageSize: CGSize
@@ -152,6 +175,19 @@ public struct OCRResult: Sendable, Hashable {
     public init(imageSize: CGSize, lines: [OCRLine]) {
         self.imageSize = imageSize
         self.lines = lines
+    }
+
+    /// OCR 文本块列表：当前每个识别行对应一个可独立选择、复制的块。
+    public var blocks: [OCRTextBlock] {
+        lines.map { line in
+            OCRTextBlock(
+                id: line.index,
+                index: line.index,
+                text: line.text,
+                lineIndices: [line.index],
+                bounds: line.bounds
+            )
+        }
     }
 
     /// 按阅读顺序拼接后的纯文本，供一键复制与文本校对使用。

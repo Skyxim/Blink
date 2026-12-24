@@ -123,6 +123,21 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         try await ocrService.recognizePlainText(in: image, cropRect: cropRect, languages: languages)
     }
 
+    /// 结构化 OCR 接口：返回完整识别行与按块选择所需的几何信息。
+    public nonisolated func recognize(
+        in image: CGImage,
+        cropRect: PixelRect,
+        languages: [String] = ["zh-Hans", "zh-Hant", "en-US"],
+        usesLanguageCorrection: Bool = true
+    ) async throws -> OCRResult {
+        try await ocrService.recognize(
+            in: image,
+            cropRect: cropRect,
+            languages: languages,
+            usesLanguageCorrection: usesLanguageCorrection
+        )
+    }
+
     public nonisolated func run(_ request: RedactionRequest) -> AsyncThrowingStream<RedactionEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
