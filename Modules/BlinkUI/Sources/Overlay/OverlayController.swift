@@ -104,7 +104,9 @@ public final class OverlayController {
 
     /// 快捷流内最近一次打码与 OCR 缓存，便于无缝移交辅助窗口及 0ms 复用快速通道结果。
     private var lastOCRResult: OCRResult?
-    private var isShowingOCROverlay = false
+    private var isShowingOCROverlay = false {
+        didSet { toolbarPanel.setOCRModeEnabled(isShowingOCROverlay) }
+    }
     private var isAutoRedactionSuppressed = false
     private var cachedFastSuggestions: [RedactionSuggestion] = []
     private var fastChannelCropRect: PixelRect?
@@ -544,10 +546,10 @@ public final class OverlayController {
             )
             panel.overlayView.updateMountedCanvas(frame: updatedRect, interactive: false, hidden: true)
 
-        case let .resizingSelection(handle, _, initialRect):
-            let resized = computeResizedRect(
+        case let .resizingSelection(handle, startViewPoint, initialRect):
+            let resized = handle.resizedRect(
                 initialRect: initialRect,
-                handle: handle,
+                startViewPoint: startViewPoint,
                 cursorPoint: clampedPoint,
                 bounds: bounds
             )
@@ -595,57 +597,15 @@ public final class OverlayController {
             commitSelectionGeometryChange(finalRect, in: panel, preserveOCRTextOverlay: true)
             NSCursor.openHand.set()
 
-        case let .resizingSelection(handle, _, initialRect):
-            let finalRect = computeResizedRect(
+        case let .resizingSelection(handle, startViewPoint, initialRect):
+            let finalRect = handle.resizedRect(
                 initialRect: initialRect,
-                handle: handle,
+                startViewPoint: startViewPoint,
                 cursorPoint: clampedPoint,
                 bounds: bounds
             )
             commitSelectionGeometryChange(finalRect, in: panel, preserveOCRTextOverlay: true)
         }
-    }
-
-    private func computeResizedRect(
-        initialRect: CGRect,
-        handle: OverlayResizeHandle,
-        cursorPoint: CGPoint,
-        bounds: CGRect
-    ) -> CGRect {
-        let minSide: CGFloat = 12
-        var minX = initialRect.minX
-        var maxX = initialRect.maxX
-        var minY = initialRect.minY
-        var maxY = initialRect.maxY
-
-        switch handle {
-        case .topLeft:
-            minX = min(cursorPoint.x, maxX - minSide)
-            minY = min(cursorPoint.y, maxY - minSide)
-        case .top:
-            minY = min(cursorPoint.y, maxY - minSide)
-        case .topRight:
-            maxX = max(cursorPoint.x, minX + minSide)
-            minY = min(cursorPoint.y, maxY - minSide)
-        case .right:
-            maxX = max(cursorPoint.x, minX + minSide)
-        case .bottomRight:
-            maxX = max(cursorPoint.x, minX + minSide)
-            maxY = max(cursorPoint.y, minY + minSide)
-        case .bottom:
-            maxY = max(cursorPoint.y, minY + minSide)
-        case .bottomLeft:
-            minX = min(cursorPoint.x, maxX - minSide)
-            maxY = max(cursorPoint.y, minY + minSide)
-        case .left:
-            minX = min(cursorPoint.x, maxX - minSide)
-        }
-
-        minX = max(bounds.minX, minX)
-        minY = max(bounds.minY, minY)
-        maxX = min(bounds.maxX, maxX)
-        maxY = min(bounds.maxY, maxY)
-        return CGRect(x: minX, y: minY, width: max(minSide, maxX - minX), height: max(minSide, maxY - minY))
     }
 
     // MARK: - 选区确认与共享画布挂载
@@ -796,11 +756,8 @@ public final class OverlayController {
                 // 选区变化后清理过期自动建议，完整保留用户手动标注与手动打码。
                 document.apply(.replaceSuggestions([]))
             }
-            if !preserveOCRTextOverlay {
-                document.setOCRTextLines([])
-            }
             lastOCRResult = nil
-            isShowingOCROverlay = preserveOCRTextOverlay && !document.ocrTextLines.isEmpty
+            if isShowingOCROverlay, !preserveOCRTextOverlay { stopOCRSelection() }
             isAutoRedactionSuppressed = false
             cachedFastSuggestions = []
             fastChannelCropRect = nil
@@ -819,6 +776,7 @@ public final class OverlayController {
         )
         panel.overlayView.updateMountedCanvas(frame: alignedViewRect, interactive: isCanvasInteractive, hidden: false)
         positionAndShowToolbar(for: alignedViewRect, in: panel)
+        if geometryChanged, isShowingOCROverlay { performOCRCopy() }
 
         if settingsStore.settings.autoFastRedactOnSelection,
            geometryChanged || fastChannelCropRect != document.cropRect
@@ -912,9 +870,11 @@ public final class OverlayController {
         }
         if isShowingOCROverlay,
            event.modifierFlags.contains(.command),
-           event.charactersIgnoringModifiers?.lowercased() == "c",
-           copySelectedOCRIfAvailable()
+           event.charactersIgnoringModifiers?.lowercased() == "c"
         {
+            if !copySelectedOCRIfAvailable() {
+                toolbarPanel.showStatus("请先选择要复制的文字", isProgress: false, tone: .neutral, autoDismissAfter: 1.8)
+            }
             return true
         }
         let context = OverlayShortcutContext(
@@ -1164,11 +1124,16 @@ public final class OverlayController {
             showsHandles: true,
             magnifierCursorPoint: nil
         )
-        panel.overlayView.updateMountedCanvas(frame: viewRect, interactive: false, hidden: false)
+        panel.overlayView.updateMountedCanvas(frame: viewRect, interactive: isShowingOCROverlay, hidden: false)
         positionAndShowToolbar(for: viewRect, in: panel)
+        if isShowingOCROverlay { performOCRCopy() }
     }
 
     private func handleSecondaryCancel(in panel: OverlayPanel) {
+        if isShowingOCROverlay {
+            stopOCRSelection()
+            return
+        }
         if isRunningDirectAction {
             ocrCopyTask?.cancel()
             ocrCopyTask = nil
@@ -1268,6 +1233,7 @@ public final class OverlayController {
 
     private func setActiveTool(_ tool: CanvasTool?) {
         let normalized: CanvasTool? = (tool == .select) ? nil : tool
+        if normalized != nil, isShowingOCROverlay { stopOCRSelection() }
         activeTool = normalized
         toolbarPanel.setSelectedTool(normalized)
 
@@ -1341,10 +1307,11 @@ public final class OverlayController {
         )
         activePanel.overlayView.updateMountedCanvas(
             frame: aligned,
-            interactive: phase == .annotating,
+            interactive: phase == .annotating || isShowingOCROverlay,
             hidden: false
         )
         positionAndShowToolbar(for: aligned, in: activePanel)
+        if isShowingOCROverlay { performOCRCopy() }
         canvasView?.needsDisplay = true
     }
 
@@ -1357,15 +1324,37 @@ public final class OverlayController {
     // MARK: - 一键 OCR 复制与一键 AI 打码
 
     private func performOCRButtonAction() {
-        if copySelectedOCRIfAvailable() {
-            return
+        if isShowingOCROverlay {
+            stopOCRSelection()
+        } else {
+            performOCRCopy()
         }
-        performOCRCopy()
+    }
+
+    private func stopOCRSelection() {
+        ocrCopyTask?.cancel()
+        ocrCopyTask = nil
+        isShowingOCROverlay = false
+        document?.setOCRTextLines([])
+        canvasView?.isOCRSelectionEnabled = false
+        toolbarPanel.hideStatus()
+        if let panel = activePanel(), let rect = panel.overlayView.currentSelectionViewRect {
+            panel.overlayView.updateMountedCanvas(frame: rect, interactive: phase == .annotating)
+            if phase == .adjusting { panel.makeFirstResponder(panel.overlayView) }
+        }
     }
 
     private func performOCRCopy() {
         guard let document else { return }
         ocrCopyTask?.cancel()
+        if activeTool != nil { setActiveTool(nil) }
+        isShowingOCROverlay = true
+        document.setOCRTextLines([])
+        canvasView?.isOCRSelectionEnabled = true
+        if let panel = activePanel(), let rect = panel.overlayView.currentSelectionViewRect {
+            panel.overlayView.updateMountedCanvas(frame: rect, interactive: true)
+            panel.makeFirstResponder(canvasView)
+        }
         toolbarPanel.showStatus("正在识别文字…", isProgress: true, tone: .neutral, autoDismissAfter: nil)
 
         let image = document.frame.image
@@ -1380,9 +1369,11 @@ public final class OverlayController {
                     cropRect: cropRect,
                     pipeline: pipeline
                 )
-                guard !Task.isCancelled, !self.isDismissed else { return }
+                guard !Task.isCancelled, !self.isDismissed, self.isShowingOCROverlay,
+                      self.document === document, document.cropRect == cropRect else { return }
 
                 guard !ocrResult.lines.isEmpty else {
+                    self.stopOCRSelection()
                     self.toolbarPanel.showStatus("未识别到文字", isProgress: false, tone: .neutral, autoDismissAfter: 2.5)
                     return
                 }
@@ -1392,7 +1383,8 @@ public final class OverlayController {
                 let overlayLines = ocrResult.lines.map {
                     OCRTextOverlayLine(id: $0.index, text: $0.text, pixelRect: $0.bounds)
                 }
-                self.document?.setOCRTextLines(overlayLines)
+                document.setOCRTextLines(overlayLines)
+                self.canvasView?.refreshOCRSelection()
                 if let panel = self.activePanel(),
                    let rect = panel.overlayView.currentSelectionViewRect {
                     panel.overlayView.updateMountedCanvas(
@@ -1412,7 +1404,8 @@ public final class OverlayController {
             } catch is CancellationError {
                 return
             } catch {
-                guard !self.isDismissed else { return }
+                guard !Task.isCancelled, !self.isDismissed, self.isShowingOCROverlay else { return }
+                self.stopOCRSelection()
                 BlinkLog.ui.error("ocr copy failed: \(error.localizedDescription)")
                 self.toolbarPanel.showStatus("文字识别失败", isProgress: false, tone: .warning, autoDismissAfter: 3.0)
             }

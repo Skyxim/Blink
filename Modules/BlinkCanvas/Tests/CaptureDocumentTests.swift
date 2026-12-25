@@ -33,6 +33,21 @@ struct CaptureDocumentTests {
         return CapturedFrame(displayID: 1, image: image, geometry: geometry, windows: [])
     }
 
+    @Test("OCR 文字选择模式与标注工具互斥")
+    func ocrSelectionMode() {
+        let doc = CaptureDocument(frame: makeDummyFrame())
+        let canvas = CanvasView(document: doc)
+        #expect(!canvas.isSelectingOCRText)
+        canvas.isOCRSelectionEnabled = true
+        #expect(canvas.isSelectingOCRText)
+        canvas.activeTool = .rect
+        #expect(!canvas.isSelectingOCRText)
+        canvas.activeTool = .select
+        #expect(canvas.isSelectingOCRText)
+        canvas.isOCRSelectionEnabled = false
+        #expect(!canvas.isSelectingOCRText)
+    }
+
     @Test("添加、切换样式与开关打码支持原子撤销和重做")
     func redactionEditUndoRedo() {
         let doc = CaptureDocument(frame: makeDummyFrame())

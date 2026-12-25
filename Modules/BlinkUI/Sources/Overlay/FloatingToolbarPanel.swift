@@ -21,7 +21,7 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
     public var onStyleChanged: ((AnnotationStyle) -> Void)?
     public var onUndo: (() -> Void)?
     public var onRedo: (() -> Void)?
-    /// OCR 按钮：首次点击识别并渲染文本，再次点击复制选中文本或全部文本。
+    /// OCR 按钮：开启或关闭文字选择模式。
     public var onOCR: (() -> Void)?
     public var onAIRedact: ((PromptPreset?, String?) -> Void)?
     /// 自动打码已出现时，主按钮在取消与恢复之间切换。
@@ -169,6 +169,10 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
 
         rebuildSecondaryBar()
         relayoutPanel()
+    }
+
+    public func setOCRModeEnabled(_ enabled: Bool) {
+        ocrButton.isToggledOn = enabled
     }
 
     public func setStyle(_ style: AnnotationStyle) {
@@ -468,7 +472,7 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
         mainStack.addArrangedSubview(makeSeparator(containerWidth: 11, lineHeight: 16))
 
         // 4. 智能能力（2）：OCR + AI 打码组合微胶囊
-        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "识别文字并渲染到截图 (O)") { [weak self] in
+        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "开启或关闭 OCR 文字选择 (O)") { [weak self] in
             self?.onOCR?()
         }
         mainStack.addArrangedSubview(ocrButton)

@@ -31,6 +31,68 @@ public enum OverlayResizeHandle: CaseIterable, Sendable, Hashable {
         }
     }
 
+    /// 整条边缘均可调整选区，四角优先进入双轴缩放。
+    public static func hitTest(at point: CGPoint, in rect: CGRect, tolerance: CGFloat = 8) -> Self? {
+        guard rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point) else { return nil }
+        let dx = min(abs(point.x - rect.minX), abs(point.x - rect.maxX))
+        let dy = min(abs(point.y - rect.minY), abs(point.y - rect.maxY))
+        let horizontal: Self? = dx <= tolerance ? (point.x <= rect.midX ? .left : .right) : nil
+        let vertical: Self? = dy <= tolerance ? (point.y <= rect.midY ? .top : .bottom) : nil
+        switch (horizontal, vertical) {
+        case (.left, .top): return .topLeft
+        case (.right, .top): return .topRight
+        case (.left, .bottom): return .bottomLeft
+        case (.right, .bottom): return .bottomRight
+        default: return horizontal ?? vertical
+        }
+    }
+
+    public func resizedRect(
+        initialRect: CGRect,
+        startViewPoint: CGPoint,
+        cursorPoint: CGPoint,
+        bounds: CGRect
+    ) -> CGRect {
+        let minSide: CGFloat = 12
+        // 从实际按下点计算位移，点击边缘热区时不会跳动到光标位置。
+        let center = center(in: initialRect)
+        let cursorPoint = CGPoint(x: center.x + cursorPoint.x - startViewPoint.x,
+                                  y: center.y + cursorPoint.y - startViewPoint.y)
+        var minX = initialRect.minX
+        var maxX = initialRect.maxX
+        var minY = initialRect.minY
+        var maxY = initialRect.maxY
+
+        switch self {
+        case .topLeft:
+            minX = min(cursorPoint.x, maxX - minSide)
+            minY = min(cursorPoint.y, maxY - minSide)
+        case .top:
+            minY = min(cursorPoint.y, maxY - minSide)
+        case .topRight:
+            maxX = max(cursorPoint.x, minX + minSide)
+            minY = min(cursorPoint.y, maxY - minSide)
+        case .right:
+            maxX = max(cursorPoint.x, minX + minSide)
+        case .bottomRight:
+            maxX = max(cursorPoint.x, minX + minSide)
+            maxY = max(cursorPoint.y, minY + minSide)
+        case .bottom:
+            maxY = max(cursorPoint.y, minY + minSide)
+        case .bottomLeft:
+            minX = min(cursorPoint.x, maxX - minSide)
+            maxY = max(cursorPoint.y, minY + minSide)
+        case .left:
+            minX = min(cursorPoint.x, maxX - minSide)
+        }
+
+        minX = max(bounds.minX, minX)
+        minY = max(bounds.minY, minY)
+        maxX = min(bounds.maxX, maxX)
+        maxY = min(bounds.maxY, maxY)
+        return CGRect(x: minX, y: minY, width: max(minSide, maxX - minX), height: max(minSide, maxY - minY))
+    }
+
     /// 控点对应的系统调整指针。
     @MainActor
     public var cursor: NSCursor {
@@ -481,6 +543,7 @@ public final class OverlayView: NSView {
         shouldInterceptPoint: ((NSPoint) -> Bool)? = nil
     ) {
         unmountCanvas()
+        canvasView.cursorRectInset = 8
         let host = PassThroughCanvasHostView(canvasView: canvasView, frame: selectionViewRect)
         host.isInteractive = interactive
         host.shouldInterceptPoint = shouldInterceptPoint
@@ -507,21 +570,10 @@ public final class OverlayView: NSView {
 
     // MARK: - 控点命中测试
 
-    /// 检测给定视图点是否命中 8 个调整控点之一（默认 14pt 容差，提供 28×28pt 隐形热区）。
-    public func hitTestHandle(at viewPoint: CGPoint, tolerance: CGFloat = 14) -> OverlayResizeHandle? {
+    /// 整条边缘的隐形热区共用同一命中逻辑，光标与实际拖拽保持一致。
+    public func hitTestHandle(at viewPoint: CGPoint, tolerance: CGFloat = 8) -> OverlayResizeHandle? {
         guard showsResizeHandles, let rect = currentSelectionViewRect else { return nil }
-        // 角点优先级高于边中点，避免靠近四角时误拖成单向缩放。
-        let handles: [OverlayResizeHandle] = [
-            .topLeft, .topRight, .bottomRight, .bottomLeft,
-            .top, .right, .bottom, .left,
-        ]
-        for handle in handles {
-            let c = handle.center(in: rect)
-            if abs(viewPoint.x - c.x) <= tolerance, abs(viewPoint.y - c.y) <= tolerance {
-                return handle
-            }
-        }
-        return nil
+        return OverlayResizeHandle.hitTest(at: viewPoint, in: rect, tolerance: tolerance)
     }
 
     // MARK: - 鼠标事件转发
@@ -741,6 +793,10 @@ public final class OverlayView: NSView {
             handle.cursor.set()
         } else if showsResizeHandles, let rect = currentSelectionViewRect, rect.contains(viewPoint) {
             if let host = canvasHostView {
+                if host.canvasView.isSelectingOCRText {
+                    NSCursor.iBeam.set()
+                    return
+                }
                 if host.isInteractive {
                     // 绘制工具激活时交由 CanvasView 的 cursorRect 控制。
                     return

@@ -95,6 +95,11 @@ let blinkUI = BlinkModule.framework(
     ]
 )
 
+let blinkUITests = BlinkModule.unitTests(
+    for: "BlinkUI",
+    mainActorDefault: true
+)
+
 let blinkApp: Target = .target(
     name: "Blink",
     destinations: .macOS,
@@ -148,6 +153,7 @@ let project = Project(
         blinkCore,
         blinkCoreTests,
         blinkCanvasTests,
+        blinkUITests,
         blinkRedactionTests,
         blinkRedactionMLXTests,
     ],
@@ -159,10 +165,17 @@ let project = Project(
             testAction: .targets([
                 "BlinkCoreTests",
                 "BlinkCanvasTests",
+                "BlinkUITests",
                 "BlinkRedactionTests",
                 "BlinkRedactionMLXTests",
             ]),
             runAction: .runAction(executable: "Blink")
+        ),
+        .scheme(
+            name: "BlinkInteractionTests",
+            shared: true,
+            buildAction: .buildAction(targets: ["BlinkUI"]),
+            testAction: .targets(["BlinkUITests", "BlinkCanvasTests"])
         ),
     ]
 )

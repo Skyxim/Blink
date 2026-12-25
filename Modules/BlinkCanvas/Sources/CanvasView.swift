@@ -130,6 +130,28 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
         return nsText.substring(with: NSRange(location: lower, length: upper - lower))
     }
 
+    /// 截图 OCR 模式独立于标注工具；识别等待期间也保留文字选择光标。
+    public var isOCRSelectionEnabled = false {
+        didSet { refreshOCRSelection() }
+    }
+
+    /// 全屏截图边缘由宿主负责缩放，辅助窗口无需留边。
+    public var cursorRectInset: CGFloat = 0 {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+
+    public var isSelectingOCRText: Bool {
+        activeTool == .select && (isOCRSelectionEnabled || !document.ocrTextLines.isEmpty)
+    }
+
+    public func refreshOCRSelection() {
+        ocrSelection = nil
+        ocrDragAnchor = nil
+        if isSelectingOCRText { selectedAnnotationID = nil }
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
     /// 是否已有 OCR 文本层或正在显示的文本选区。
     public var hasOCRTextLines: Bool {
         !document.ocrTextLines.isEmpty || ocrSelection != nil
@@ -659,11 +681,12 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
 
     public override func resetCursorRects() {
         let cursor: NSCursor = switch activeTool {
-        case .select: .arrow
+        case .select: isSelectingOCRText ? .iBeam : .arrow
         case .text: .iBeam
         default: .crosshair
         }
-        addCursorRect(bounds, cursor: cursor)
+        let rect = bounds.insetBy(dx: cursorRectInset, dy: cursorRectInset)
+        if rect.width > 0, rect.height > 0 { addCursorRect(rect, cursor: cursor) }
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -678,17 +701,18 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
             }
             return
         }
-        if event.clickCount >= 2, activeTool == .select {
+        if event.clickCount >= 2, isSelectingOCRText {
             if displayedPixelRect.contains(pixelPoint(from: localPoint)) {
                 let target = document.ocrTextLines.first { line in
                     line.pixelRect.rect.contains(pixelPoint(from: localPoint))
-                } ?? document.ocrTextLines.first
+                }
                 if let target {
                     let length = (target.text as NSString).length
                     // 双击按行选中，交互对应 Apple 图片文字识别中的整行选择。
                     ocrSelection = (target.id, 0, length)
-                    ocrDragAnchor = (target.id, 0)
+                    ocrDragAnchor = nil
                     selectedAnnotationID = nil
+                    needsDisplay = true
                     return
                 }
             }
@@ -698,7 +722,9 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
 
         switch activeTool {
         case .select:
-            if beginOCRTextSelection(at: pixelPt) {
+            if isSelectingOCRText {
+                if !beginOCRTextSelection(at: pixelPt) { refreshOCRSelection() }
+                needsDisplay = true
                 return
             }
             let hitTolerance = max(8.0, 8.0 * pixelsPerViewPoint)
