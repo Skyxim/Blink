@@ -104,6 +104,8 @@ public final class OverlayController {
 
     /// 快捷流内最近一次打码与 OCR 缓存，便于无缝移交辅助窗口及 0ms 复用快速通道结果。
     private var lastOCRResult: OCRResult?
+    private var isShowingOCROverlay = false
+    private var isAutoRedactionSuppressed = false
     private var cachedFastSuggestions: [RedactionSuggestion] = []
     private var fastChannelCropRect: PixelRect?
     private var hasCompletedSemanticForCurrentCrop: Bool = false
@@ -455,6 +457,14 @@ public final class OverlayController {
 
         switch phase {
         case .selecting:
+            if isShowingOCROverlay, let canvasView, canvasView.hasOCRTextLines,
+               activeDisplayID == displayID,
+               let currentRect = panel.overlayView.currentSelectionViewRect,
+               currentRect.contains(viewPoint)
+            {
+                // OCR 文本层消耗内部点击，避免误拖整个选区。
+                return
+            }
             if activeDisplayID != displayID {
                 switchActivePanel(to: panel)
             }
@@ -490,6 +500,9 @@ public final class OverlayController {
                 cancelActiveRedaction()
                 dragOperation = .resizingSelection(handle: handle, startViewPoint: viewPoint, initialRect: currentRect)
                 toolbarPanel.orderOut(nil)
+            } else if isShowingOCROverlay, currentRect.contains(viewPoint),
+                      panel.overlayView.canvasHostView?.shouldInterceptPoint?(viewPoint) == true {
+                // OCR 文本选择由 CanvasView 处理，但选区边缘仍保留八向缩放。
             }
         }
     }
@@ -579,7 +592,7 @@ public final class OverlayController {
             let movedX = min(max(initialRect.minX + dx, bounds.minX), bounds.maxX - initialRect.width)
             let movedY = min(max(initialRect.minY + dy, bounds.minY), bounds.maxY - initialRect.height)
             let finalRect = CGRect(x: movedX, y: movedY, width: initialRect.width, height: initialRect.height)
-            commitSelectionGeometryChange(finalRect, in: panel)
+            commitSelectionGeometryChange(finalRect, in: panel, preserveOCRTextOverlay: true)
             NSCursor.openHand.set()
 
         case let .resizingSelection(handle, _, initialRect):
@@ -589,7 +602,7 @@ public final class OverlayController {
                 cursorPoint: clampedPoint,
                 bounds: bounds
             )
-            commitSelectionGeometryChange(finalRect, in: panel)
+            commitSelectionGeometryChange(finalRect, in: panel, preserveOCRTextOverlay: true)
         }
     }
 
@@ -648,7 +661,8 @@ public final class OverlayController {
             performAIRedaction(preset: activePreset, customDirective: nil)
 
         case .ocr:
-            performDirectOCR(forViewRect: rawViewRect, in: panel)
+            confirmInitialSelection(rawViewRect, in: panel, allowAutoFastRedaction: false)
+            performOCRCopy()
 
         case .pin:
             performDirectPin(forViewRect: rawViewRect, in: panel)
@@ -674,6 +688,8 @@ public final class OverlayController {
         let newDocument = CaptureDocument(frame: panel.overlayView.frameData, cropRect: pixelRect)
         document = newDocument
         lastOCRResult = nil
+        isShowingOCROverlay = false
+        isAutoRedactionSuppressed = false
         cachedFastSuggestions = []
         fastChannelCropRect = nil
         hasCompletedSemanticForCurrentCrop = false
@@ -736,6 +752,9 @@ public final class OverlayController {
         if panel.overlayView.hitTestHandle(at: overlayViewPoint) != nil {
             return false
         }
+        if isShowingOCROverlay {
+            return true
+        }
         if activeTool != nil {
             return true
         }
@@ -758,7 +777,11 @@ public final class OverlayController {
         return false
     }
 
-    private func commitSelectionGeometryChange(_ rawViewRect: CGRect, in panel: OverlayPanel) {
+    private func commitSelectionGeometryChange(
+        _ rawViewRect: CGRect,
+        in panel: OverlayPanel,
+        preserveOCRTextOverlay: Bool = false
+    ) {
         guard let document else { return }
         let pixelRect = panel.overlayView.pixelRect(from: rawViewRect)
         guard pixelRect.rect.width >= 2, pixelRect.rect.height >= 2 else { return }
@@ -773,7 +796,12 @@ public final class OverlayController {
                 // 选区变化后清理过期自动建议，完整保留用户手动标注与手动打码。
                 document.apply(.replaceSuggestions([]))
             }
+            if !preserveOCRTextOverlay {
+                document.setOCRTextLines([])
+            }
             lastOCRResult = nil
+            isShowingOCROverlay = preserveOCRTextOverlay && !document.ocrTextLines.isEmpty
+            isAutoRedactionSuppressed = false
             cachedFastSuggestions = []
             fastChannelCropRect = nil
             hasCompletedSemanticForCurrentCrop = false
@@ -783,7 +811,7 @@ public final class OverlayController {
         }
         syncUndoRedoState()
 
-        let isCanvasInteractive = (phase == .annotating)
+        let isCanvasInteractive = (phase == .annotating) || isShowingOCROverlay
         panel.overlayView.renderSelectionState(
             selectionViewRect: alignedViewRect,
             showsHandles: true,
@@ -796,6 +824,8 @@ public final class OverlayController {
            geometryChanged || fastChannelCropRect != document.cropRect
         {
             performAutoFastRedaction(for: document)
+        } else if geometryChanged {
+            toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
         }
     }
 
@@ -806,6 +836,7 @@ public final class OverlayController {
         toolbarPanel.orderFrontRegardless()
     }
 
+
     private func resetToSelecting(in panel: OverlayPanel) {
         cancelActiveRedaction()
         ocrCopyTask?.cancel()
@@ -814,12 +845,15 @@ public final class OverlayController {
         toolbarPanel.dismissPopovers()
         toolbarPanel.orderOut(nil)
         toolbarPanel.setSelectedTool(nil)
+        toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
 
         panel.overlayView.unmountCanvas()
         canvasView = nil
         document = nil
         activeTool = nil
         lastOCRResult = nil
+        isShowingOCROverlay = false
+        isAutoRedactionSuppressed = false
         cachedFastSuggestions = []
         fastChannelCropRect = nil
         hasCompletedSemanticForCurrentCrop = false
@@ -875,6 +909,13 @@ public final class OverlayController {
         case .selecting: .selecting
         case .adjusting: .adjusting
         case .annotating: .annotating
+        }
+        if isShowingOCROverlay,
+           event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "c",
+           copySelectedOCRIfAvailable()
+        {
+            return true
         }
         let context = OverlayShortcutContext(
             phase: shortcutPhase,
@@ -996,7 +1037,7 @@ public final class OverlayController {
 
         case .runOCRCopy:
             ensureSelectionLocked(in: panel, allowAutoFastRedaction: false)
-            performOCRCopy()
+            performOCRButtonAction()
 
         case .runAIRedaction:
             ensureSelectionLocked(in: panel, allowAutoFastRedaction: false)
@@ -1050,6 +1091,13 @@ public final class OverlayController {
             return
         }
         canvasView.previewsOriginalWithoutRedactions.toggle()
+        if canvasView.previewsOriginalWithoutRedactions != isAutoRedactionSuppressed {
+            isAutoRedactionSuppressed = canvasView.previewsOriginalWithoutRedactions
+            toolbarPanel.setAutoRedactToggleState(
+                hasAutoRedaction: document.redactions.contains(where: { !$0.isManual }),
+                isSuppressed: isAutoRedactionSuppressed
+            )
+        }
         if canvasView.previewsOriginalWithoutRedactions {
             toolbarPanel.showStatus(
                 "原图对比中（按 H 恢复，导出仍保留打码）",
@@ -1060,6 +1108,19 @@ public final class OverlayController {
         } else {
             toolbarPanel.showStatus("已恢复打码预览", isProgress: false, tone: .neutral, autoDismissAfter: 1.6)
         }
+    }
+
+    private func copySelectedOCRIfAvailable() -> Bool {
+        guard isShowingOCROverlay, let canvasView, let copied = canvasView.copySelectedOCRText() else {
+            return false
+        }
+        toolbarPanel.showStatus(
+            "已复制选中文字（\(copied.count) 字）",
+            isProgress: false,
+            tone: .success,
+            autoDismissAfter: 2.4
+        )
+        return true
     }
 
     private static func shortcutModifiers(from flags: NSEvent.ModifierFlags) -> OverlayShortcutModifiers {
@@ -1157,8 +1218,8 @@ public final class OverlayController {
             self?.performRedo()
         }
 
-        toolbarPanel.onOCRCopy = { [weak self] in
-            self?.performOCRCopy()
+        toolbarPanel.onOCR = { [weak self] in
+            self?.performOCRButtonAction()
         }
 
         toolbarPanel.onSelectPreset = { [weak self] presetID in
@@ -1167,6 +1228,10 @@ public final class OverlayController {
 
         toolbarPanel.onAIRedact = { [weak self] preset, directive in
             self?.performAIRedaction(preset: preset, customDirective: directive)
+        }
+
+        toolbarPanel.onToggleAutoRedaction = { [weak self] in
+            self?.toggleAutoRedaction()
         }
 
         toolbarPanel.onDirectivePopoverClosed = { [weak self] in
@@ -1235,6 +1300,30 @@ public final class OverlayController {
         syncAfterUndoRedo()
     }
 
+    /// 自动打码结果存在时，允许用户暂时取消效果并再次恢复；沙盒效果由 CanvasView 统一渲染。
+    private func toggleAutoRedaction() {
+        guard let document,
+              let canvasView,
+              document.redactions.contains(where: { !$0.isManual })
+        else { return }
+
+        isAutoRedactionSuppressed.toggle()
+        canvasView.previewsOriginalWithoutRedactions = isAutoRedactionSuppressed
+        canvasView.needsDisplay = true
+        toolbarPanel.setAutoRedactToggleState(
+            hasAutoRedaction: true,
+            isSuppressed: isAutoRedactionSuppressed
+        )
+        toolbarPanel.showStatus(
+            isAutoRedactionSuppressed
+                ? "已取消自动打码（可再次点击恢复）"
+                : "已恢复自动打码",
+            isProgress: false,
+            tone: isAutoRedactionSuppressed ? .neutral : .success,
+            autoDismissAfter: 2.2
+        )
+    }
+
     private func performRedo() {
         guard let document, document.undoManager.canRedo else { return }
         document.undoManager.redo()
@@ -1267,6 +1356,13 @@ public final class OverlayController {
 
     // MARK: - 一键 OCR 复制与一键 AI 打码
 
+    private func performOCRButtonAction() {
+        if copySelectedOCRIfAvailable() {
+            return
+        }
+        performOCRCopy()
+    }
+
     private func performOCRCopy() {
         guard let document else { return }
         ocrCopyTask?.cancel()
@@ -1279,31 +1375,40 @@ public final class OverlayController {
         ocrCopyTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let plainText: String
-                if let defaultPipeline = pipeline as? DefaultRedactionPipeline {
-                    plainText = try await defaultPipeline.recognizePlainText(in: image, cropRect: cropRect)
-                } else {
-                    plainText = try await VisionOCRService().recognizePlainText(
-                        in: image,
-                        cropRect: cropRect,
-                        languages: ["zh-Hans", "zh-Hant", "en-US"]
-                    )
-                }
+                let ocrResult = try await self.recognizeOCR(
+                    in: image,
+                    cropRect: cropRect,
+                    pipeline: pipeline
+                )
                 guard !Task.isCancelled, !self.isDismissed else { return }
 
-                let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
+                guard !ocrResult.lines.isEmpty else {
                     self.toolbarPanel.showStatus("未识别到文字", isProgress: false, tone: .neutral, autoDismissAfter: 2.5)
-                } else {
-                    BlinkExportHelper.copyTextToPasteboard(plainText)
-                    self.toolbarPanel.showStatus(
-                        "已复制识别文字（\(trimmed.count) 字）",
-                        isProgress: false,
-                        tone: .success,
-                        autoDismissAfter: 2.6
-                    )
-                    BlinkLog.ui.info("copied ocr plain text (\(trimmed.count) chars)")
+                    return
                 }
+
+                self.lastOCRResult = ocrResult
+                self.isShowingOCROverlay = true
+                let overlayLines = ocrResult.lines.map {
+                    OCRTextOverlayLine(id: $0.index, text: $0.text, pixelRect: $0.bounds)
+                }
+                self.document?.setOCRTextLines(overlayLines)
+                if let panel = self.activePanel(),
+                   let rect = panel.overlayView.currentSelectionViewRect {
+                    panel.overlayView.updateMountedCanvas(
+                        frame: rect,
+                        interactive: true,
+                        hidden: false
+                    )
+                    panel.makeFirstResponder(self.canvasView)
+                }
+                self.toolbarPanel.showStatus(
+                    "已渲染识别文字 · 拖动选择，⌘C 复制",
+                    isProgress: false,
+                    tone: .success,
+                    autoDismissAfter: 3.2
+                )
+                BlinkLog.ui.info("rendered ocr text (\(ocrResult.lines.count) lines)")
             } catch is CancellationError {
                 return
             } catch {
@@ -1314,9 +1419,29 @@ public final class OverlayController {
         }
     }
 
+    /// 使用与打码管线一致的识别结果坐标；没有语义管线时回退到 Apple Vision。
+    private func recognizeOCR(
+        in image: CGImage,
+        cropRect: PixelRect,
+        pipeline: any RedactionPipeline
+    ) async throws -> OCRResult {
+        if let defaultPipeline = pipeline as? DefaultRedactionPipeline {
+            return try await defaultPipeline.recognize(in: image, cropRect: cropRect)
+        }
+        let service = VisionOCRService()
+        return try await service.recognize(
+            in: image,
+            cropRect: cropRect,
+            languages: ["zh-Hans", "zh-Hant", "en-US"],
+            usesLanguageCorrection: true
+        )
+    }
+
     /// 选区确认或调整后在后台静默运行快速通道打码：不弹进度条、0 命中完全静默，同时预热 OCR 与快速检测缓存。
     private func performAutoFastRedaction(for document: CaptureDocument) {
         cancelActiveRedaction()
+        isAutoRedactionSuppressed = false
+        toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
 
         var config = RedactionConfig(settings: settingsStore.settings)
         config.enableSemanticAI = false
@@ -1355,6 +1480,11 @@ public final class OverlayController {
                         self.cachedFastSuggestions = deduplicated
                         self.accumulatedSuggestions = deduplicated
                         document.apply(.replaceSuggestions(deduplicated))
+                        self.isAutoRedactionSuppressed = false
+                        self.toolbarPanel.setAutoRedactToggleState(
+                            hasAutoRedaction: !deduplicated.isEmpty,
+                            isSuppressed: false
+                        )
                         self.canvasView?.needsDisplay = true
                         self.syncUndoRedoState()
 
@@ -1373,6 +1503,10 @@ public final class OverlayController {
                             let message = summary.isEmpty
                                 ? "已自动打码 \(fastSuggestions.count) 处 · 点击可取消"
                                 : "已自动打码 \(fastSuggestions.count) 处（\(summary)）· 点击可取消"
+                            self.toolbarPanel.setAutoRedactToggleState(
+                                hasAutoRedaction: true,
+                                isSuppressed: self.isAutoRedactionSuppressed
+                            )
                             self.toolbarPanel.showStatus(
                                 message,
                                 isProgress: false,
@@ -1393,6 +1527,8 @@ public final class OverlayController {
     private func performAIRedaction(preset: PromptPreset?, customDirective: String?) {
         guard let document else { return }
         redactionTask?.cancel()
+        isAutoRedactionSuppressed = false
+        toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
         if canvasView?.previewsOriginalWithoutRedactions == true {
             canvasView?.previewsOriginalWithoutRedactions = false
         }
@@ -1755,6 +1891,9 @@ public final class OverlayController {
     }
 
     private func performCopyAndFinish() {
+        if copySelectedOCRIfAvailable() {
+            return
+        }
         guard let document else { return }
         canvasView?.commitPendingTextEdit()
         copyAndFinish(document: document)

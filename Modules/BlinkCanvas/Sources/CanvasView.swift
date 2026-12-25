@@ -12,6 +12,8 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
             guard oldValue !== document else { return }
             cancelPendingTextEdit()
             dragState = nil
+            ocrSelection = nil
+            ocrDragAnchor = nil
             renderer.invalidateDraftPreviewCache()
             selectedAnnotationID = nil
             needsDisplay = true
@@ -29,6 +31,8 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
             }
             if activeTool != .select {
                 selectedAnnotationID = nil
+                ocrSelection = nil
+                ocrDragAnchor = nil
             }
             dragState = nil
             window?.invalidateCursorRects(for: self)
@@ -112,6 +116,24 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
     private var activeTextField: NSTextField?
     private var activeTextOriginPixel: CGPoint?
     private var isCancellingTextEdit = false
+    private var ocrSelection: (lineID: Int, lower: Int, upper: Int)?
+    private var ocrDragAnchor: (lineID: Int, offset: Int)?
+
+    /// 当前选中的 OCR 文本，供 Cmd+C 与上层按钮复制。
+    public var selectedOCRText: String {
+        guard let ocrSelection,
+              let line = document.ocrTextLines.first(where: { $0.id == ocrSelection.lineID })
+        else { return "" }
+        let nsText = line.text as NSString
+        let lower = min(max(ocrSelection.lower, 0), nsText.length)
+        let upper = min(max(ocrSelection.upper, lower), nsText.length)
+        return nsText.substring(with: NSRange(location: lower, length: upper - lower))
+    }
+
+    /// 是否已有 OCR 文本层或正在显示的文本选区。
+    public var hasOCRTextLines: Bool {
+        !document.ocrTextLines.isEmpty || ocrSelection != nil
+    }
 
     // MARK: - 初始化
 
@@ -277,6 +299,7 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
         let _ = document.cropRect
         let annotations = document.annotations
         let redactions = document.redactions
+        let ocrTextLines = document.ocrTextLines
         let highlightedID = document.highlightedSuggestionID
 
         if displayCropOnly {
@@ -318,6 +341,11 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
                 in: context,
                 clipRect: displayRect
             )
+        }
+
+        // OCR 文本直接覆盖在原始像素位置，保留截图的视觉上下文。
+        if !ocrTextLines.isEmpty, activeTool == .select {
+            drawOCRTextOverlay(ocrTextLines, in: context, clipRect: displayRect)
         }
 
         // 4. 绘制当前选中标注的选框。
@@ -503,6 +531,130 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
+    /// 绘制 OCR 文本层：文字按原识别行坐标定位，选中态使用半透明系统强调色。
+    private func drawOCRTextOverlay(
+        _ lines: [OCRTextOverlayLine],
+        in context: CGContext,
+        clipRect: CGRect
+    ) {
+        context.saveGState()
+        context.clip(to: clipRect)
+        defer { context.restoreGState() }
+
+        let scale = imageDisplayRect.width / max(displayedPixelRect.width, 1)
+        for line in lines {
+            let rect = viewRect(from: line.pixelRect).insetBy(dx: 1, dy: 1)
+            guard rect.width >= 2, rect.height >= 2, !line.text.isEmpty else { continue }
+
+            let fontSize = max(9, min(rect.height * 0.76, 22))
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byClipping
+            let baseAttributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor(srgbRed: 0.08, green: 0.08, blue: 0.1, alpha: 0.92),
+                .paragraphStyle: paragraph,
+            ]
+
+            // 选区内的深色半透明底仅增强可读性，不改变原图像素或导出结果。
+            let backdrop = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+            NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.68).setFill()
+            backdrop.fill()
+
+            if let selection = ocrSelection, selection.lineID == line.id {
+                let lower = min(max(selection.lower, 0), (line.text as NSString).length)
+                let upper = min(max(selection.upper, lower), (line.text as NSString).length)
+                let nsText = line.text as NSString
+                let prefix = nsText.substring(to: lower) as NSString
+                let selectedText = nsText.substring(with: NSRange(location: lower, length: upper - lower)) as NSString
+                let prefixWidth = prefix.size(withAttributes: baseAttributes).width
+                let selectedWidth = selectedText.size(withAttributes: baseAttributes).width
+                let highlightRect = CGRect(
+                    x: min(rect.maxX - 2, rect.minX + 2 + prefixWidth * scale),
+                    y: rect.minY + 1,
+                    width: min(max(selectedWidth * scale, 1), rect.width - 2),
+                    height: max(rect.height - 2, 1)
+                )
+                NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+                highlightRect.fill()
+            }
+
+            let textRect = rect.insetBy(dx: 2, dy: max(0, (rect.height - fontSize * 1.15) * 0.5))
+            (line.text as NSString).draw(in: textRect, withAttributes: baseAttributes)
+        }
+    }
+
+    public var ocrTextOverlayLines: [OCRTextOverlayLine] {
+        document.ocrTextLines
+    }
+
+    public func copySelectedOCRText() -> String? {
+        guard !selectedOCRText.isEmpty else { return nil }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(selectedOCRText, forType: .string)
+        return selectedOCRText
+    }
+
+    private func beginOCRTextSelection(at pixelPoint: CGPoint) -> Bool {
+        guard activeTool == .select, !document.ocrTextLines.isEmpty else { return false }
+        var hitLine = document.ocrTextLines.reversed().first { line in
+            line.pixelRect.rect.insetBy(dx: -4, dy: -4).contains(pixelPoint)
+        }
+        if hitLine == nil {
+            // 行间距很小时也按最近行命中，交互手感接近系统图片文字选择。
+            let nearest = document.ocrTextLines.min { lhs, rhs in
+                let ld = hypot(
+                    max(lhs.pixelRect.rect.minX - pixelPoint.x, 0, pixelPoint.x - lhs.pixelRect.rect.maxX),
+                    max(lhs.pixelRect.rect.minY - pixelPoint.y, 0, pixelPoint.y - lhs.pixelRect.rect.maxY)
+                )
+                let rd = hypot(
+                    max(rhs.pixelRect.rect.minX - pixelPoint.x, 0, pixelPoint.x - rhs.pixelRect.rect.maxX),
+                    max(rhs.pixelRect.rect.minY - pixelPoint.y, 0, pixelPoint.y - rhs.pixelRect.rect.maxY)
+                )
+                return ld < rd
+            }
+            if let nearest, nearest.pixelRect.rect.insetBy(dx: -18, dy: -12).contains(pixelPoint) {
+                hitLine = nearest
+            }
+        }
+        guard let line = hitLine else { return false }
+        let nsText = line.text as NSString
+        let offset = Self.characterOffset(for: pixelPoint.x, in: nsText, line: line)
+        ocrDragAnchor = (line.id, offset)
+        ocrSelection = (line.id, offset, offset)
+        selectedAnnotationID = nil
+        return true
+    }
+
+    private func updateOCRTextSelection(to pixelPoint: CGPoint) {
+        guard let anchor = ocrDragAnchor else { return }
+        let allLines = document.ocrTextLines
+        guard let line = allLines.first(where: { $0.id == anchor.lineID }) else {
+            ocrDragAnchor = nil
+            return
+        }
+        let nsText = line.text as NSString
+        let offset = Self.characterOffset(for: pixelPoint.x, in: nsText, line: line)
+        if pixelPoint.y < line.pixelRect.rect.minY - line.pixelRect.rect.height {
+            ocrSelection = nil
+        } else {
+            ocrSelection = (
+                lineID: anchor.lineID,
+                lower: min(anchor.offset, offset),
+                upper: max(anchor.offset, offset)
+            )
+        }
+    }
+
+    private static func characterOffset(for x: CGFloat, in text: NSString, line: OCRTextOverlayLine) -> Int {
+        guard text.length > 0, line.pixelRect.rect.width > 0 else { return 0 }
+        let rect = line.pixelRect.rect
+        let left = rect.minX + 2
+        let availableWidth = max(rect.width - 4, 1)
+        let normalized = min(max((x - left) / availableWidth, 0), 1)
+        return min(text.length, Int((normalized * CGFloat(text.length)).rounded()))
+    }
+
     // MARK: - 鼠标与键盘事件
 
     public override func resetCursorRects() {
@@ -526,11 +678,29 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
             }
             return
         }
+        if event.clickCount >= 2, activeTool == .select {
+            if displayedPixelRect.contains(pixelPoint(from: localPoint)) {
+                let target = document.ocrTextLines.first { line in
+                    line.pixelRect.rect.contains(pixelPoint(from: localPoint))
+                } ?? document.ocrTextLines.first
+                if let target {
+                    let length = (target.text as NSString).length
+                    // 双击按行选中，交互对应 Apple 图片文字识别中的整行选择。
+                    ocrSelection = (target.id, 0, length)
+                    ocrDragAnchor = (target.id, 0)
+                    selectedAnnotationID = nil
+                    return
+                }
+            }
+        }
 
         let pixelPt = pixelPoint(from: localPoint)
 
         switch activeTool {
         case .select:
+            if beginOCRTextSelection(at: pixelPt) {
+                return
+            }
             let hitTolerance = max(8.0, 8.0 * pixelsPerViewPoint)
             if let hitAnnotation = document.annotations.reversed().first(where: {
                 $0.hitTest(point: pixelPt, tolerance: hitTolerance)
@@ -584,6 +754,12 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        if ocrDragAnchor != nil {
+            let localPoint = convert(event.locationInWindow, from: nil)
+            updateOCRTextSelection(to: pixelPoint(from: localPoint))
+            needsDisplay = true
+            return
+        }
         guard let currentState = dragState else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         let clampedPixel = clampPixelPoint(pixelPoint(from: localPoint))
@@ -617,6 +793,10 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     public override func mouseUp(with event: NSEvent) {
+        if ocrDragAnchor != nil {
+            ocrDragAnchor = nil
+            return
+        }
         guard let finishedState = dragState else { return }
         dragState = nil
 
@@ -662,6 +842,14 @@ public final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     public override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "c",
+           !selectedOCRText.isEmpty
+        {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(selectedOCRText, forType: .string)
+            return
+        }
         switch event.keyCode {
         case 0x33, 0x75: // Delete / Forward Delete
             if selectedAnnotationID != nil {

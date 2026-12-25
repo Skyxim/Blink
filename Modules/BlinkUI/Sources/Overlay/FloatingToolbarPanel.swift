@@ -21,8 +21,11 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
     public var onStyleChanged: ((AnnotationStyle) -> Void)?
     public var onUndo: (() -> Void)?
     public var onRedo: (() -> Void)?
-    public var onOCRCopy: (() -> Void)?
+    /// OCR 按钮：首次点击识别并渲染文本，再次点击复制选中文本或全部文本。
+    public var onOCR: (() -> Void)?
     public var onAIRedact: ((PromptPreset?, String?) -> Void)?
+    /// 自动打码已出现时，主按钮在取消与恢复之间切换。
+    public var onToggleAutoRedaction: (() -> Void)?
     public var onSelectPreset: ((UUID) -> Void)?
     public var onDirectivePopoverClosed: (() -> Void)?
     public var onPin: (() -> Void)?
@@ -248,6 +251,14 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
         aiSplitPill.isRedacting = isRedacting
     }
 
+    /// 自动打码完成后的取消/恢复状态；按钮图标和提示同步反映当前是否已关闭自动打码。
+    public func setAutoRedactToggleState(hasAutoRedaction: Bool, isSuppressed: Bool) {
+        aiSplitPill.setAutoRedactToggleState(
+            isAvailable: hasAutoRedaction,
+            isSuppressed: hasAutoRedaction && isSuppressed
+        )
+    }
+
     /// 显示独立顶部居中 HUD 状态玻璃胶囊（与工具栏完全解耦，绝不引起工具栏尺寸或位置跳动）。
     public func showStatus(
         _ message: String,
@@ -457,14 +468,18 @@ public final class FloatingToolbarPanel: NSPanel, NSPopoverDelegate {
         mainStack.addArrangedSubview(makeSeparator(containerWidth: 11, lineHeight: 16))
 
         // 4. 智能能力（2）：OCR + AI 打码组合微胶囊
-        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "一键识别并复制文字 (O)") { [weak self] in
-            self?.onOCRCopy?()
+        ocrButton = ToolbarIconButton(symbolName: "doc.text.viewfinder", tooltip: "识别文字并渲染到截图 (O)") { [weak self] in
+            self?.onOCR?()
         }
         mainStack.addArrangedSubview(ocrButton)
 
         aiSplitPill = AISplitPillView(
             onPrimaryClick: { [weak self] in
                 guard let self else { return }
+                if self.aiSplitPill.hasAutoRedaction {
+                    self.onToggleAutoRedaction?()
+                    return
+                }
                 let activePreset = self.presets.first { $0.id == self.selectedPresetID }
                 self.onAIRedact?(activePreset, nil)
             },
@@ -1271,12 +1286,20 @@ private final class AISplitPillView: NSView {
     private let dividerView = NSView()
     private let menuButton: SplitSegmentButton
     private let spinner = NSProgressIndicator()
+    private(set) var hasAutoRedaction = false
+    private var isAutoRedactSuppressed = false
 
     var isRedacting: Bool = false {
         didSet {
             guard oldValue != isRedacting else { return }
             updateRedactingState()
         }
+    }
+
+    func setAutoRedactToggleState(isAvailable: Bool, isSuppressed: Bool) {
+        hasAutoRedaction = isAvailable
+        isAutoRedactSuppressed = isAvailable && isSuppressed
+        updateRedactingState()
     }
 
     init(
@@ -1362,9 +1385,24 @@ private final class AISplitPillView: NSView {
     }
 
     private func updateRedactingState() {
-        primaryButton.image = isRedacting
-            ? nil
-            : NSImage(systemSymbolName: "wand.and.sparkles", accessibilityDescription: "一键 AI 深度打码（自动复用已识别文字）")
+        if isRedacting {
+            primaryButton.image = nil
+            primaryButton.toolTip = "正在自动打码…"
+        } else if hasAutoRedaction {
+            let symbol = isAutoRedactSuppressed ? "eye" : "eye.slash"
+            let description = isAutoRedactSuppressed ? "恢复自动打码" : "取消自动打码"
+            primaryButton.image = NSImage(
+                systemSymbolName: symbol,
+                accessibilityDescription: description
+            )
+            primaryButton.toolTip = description
+        } else {
+            primaryButton.image = NSImage(
+                systemSymbolName: "wand.and.sparkles",
+                accessibilityDescription: "一键 AI 深度打码（自动复用已识别文字）"
+            )
+            primaryButton.toolTip = "一键 AI 深度打码 (D)"
+        }
         spinner.isHidden = !isRedacting
         if isRedacting {
             spinner.startAnimation(nil)

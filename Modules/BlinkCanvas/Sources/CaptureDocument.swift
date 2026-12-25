@@ -2,6 +2,19 @@ import Foundation
 import BlinkCore
 import Observation
 
+/// OCR 识别出的只读文本行，坐标与截图像素一致。
+public nonisolated struct OCRTextOverlayLine: Sendable, Identifiable, Hashable {
+    public let id: Int
+    public let text: String
+    public let pixelRect: PixelRect
+
+    public init(id: Int, text: String, pixelRect: PixelRect) {
+        self.id = id
+        self.text = text
+        self.pixelRect = pixelRect
+    }
+}
+
 /// 画布中的单条打码项（手动绘制或自动检测建议）。
 public nonisolated struct RedactionItem: Sendable, Identifiable, Hashable {
     public let id: UUID
@@ -73,6 +86,7 @@ public final class CaptureDocument {
     public private(set) var cropRect: PixelRect
     public private(set) var annotations: [Annotation] = []
     public private(set) var redactions: [RedactionItem] = []
+    public private(set) var ocrTextLines: [OCRTextOverlayLine] = []
 
     /// 当前悬停高亮的打码建议标识（不记入撤销栈，供辅助窗口侧栏与画布联动）。
     public var highlightedSuggestionID: SuggestionID?
@@ -130,6 +144,11 @@ public final class CaptureDocument {
     /// 当前处于启用状态的打码项列表。
     public var activeRedactions: [RedactionItem] {
         redactions.filter(\.isEnabled)
+    }
+
+    /// 设置当前选区的 OCR 文本叠加层；OCR 结果不参与撤销栈。
+    public func setOCRTextLines(_ lines: [OCRTextOverlayLine]) {
+        ocrTextLines = lines
     }
 
     /// 唯一文档写入入口，所有修改自动登记到 `undoManager`。

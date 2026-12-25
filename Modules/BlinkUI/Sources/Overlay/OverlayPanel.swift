@@ -410,7 +410,7 @@ public final class OverlayView: NSView {
         selectionOuterStrokeLayer.path = borderPath
         selectionInnerStrokeLayer.path = borderPath
 
-        let handleSize: CGFloat = 7
+        let handleSize: CGFloat = 9
         for (handle, handleLayer) in handleLayers {
             handleLayer.isHidden = !showsHandles
             if showsHandles {
@@ -507,10 +507,15 @@ public final class OverlayView: NSView {
 
     // MARK: - 控点命中测试
 
-    /// 检测给定视图点是否命中 8 个调整控点之一（默认 10pt 容差，提供 20×20pt 隐形热区）。
-    public func hitTestHandle(at viewPoint: CGPoint, tolerance: CGFloat = 10) -> OverlayResizeHandle? {
+    /// 检测给定视图点是否命中 8 个调整控点之一（默认 14pt 容差，提供 28×28pt 隐形热区）。
+    public func hitTestHandle(at viewPoint: CGPoint, tolerance: CGFloat = 14) -> OverlayResizeHandle? {
         guard showsResizeHandles, let rect = currentSelectionViewRect else { return nil }
-        for handle in OverlayResizeHandle.allCases {
+        // 角点优先级高于边中点，避免靠近四角时误拖成单向缩放。
+        let handles: [OverlayResizeHandle] = [
+            .topLeft, .topRight, .bottomRight, .bottomLeft,
+            .top, .right, .bottom, .left,
+        ]
+        for handle in handles {
             let c = handle.center(in: rect)
             if abs(viewPoint.x - c.x) <= tolerance, abs(viewPoint.y - c.y) <= tolerance {
                 return handle
