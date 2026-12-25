@@ -250,60 +250,81 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         return questions
     }
 
+    /// 将全部问题按协议上限切分为多个请求批次；请求上限不能造成未发送节点静默漏判。
+    public static func batchedQuestions(
+        from projection: AIProjection,
+        maxQuestions: Int = maxQuestionsPerRequest
+    ) -> [[DecisionsQuestionItem]] {
+        let all = buildQuestions(
+            from: projection,
+            maxQuestions: max(1, projection.slotsByID.count + projection.rawFallbackLineIndices.count)
+        )
+        let limit = max(1, maxQuestions)
+        guard all.count > limit else { return all.isEmpty ? [] : [all] }
+        return stride(from: 0, to: all.count, by: limit).map {
+            Array(all[$0 ..< min($0 + limit, all.count)])
+        }
+    }
+
+    public static func batchedQuestions(
+        from sceneGraph: ScreenSceneGraph,
+        maxQuestions: Int = maxQuestionsPerRequest
+    ) -> [[DecisionsQuestionItem]] {
+        let all = buildQuestions(from: sceneGraph, maxQuestions: max(1, sceneGraph.candidatesByID.count + sceneGraph.tableColumnsByID.count))
+        let limit = max(1, maxQuestions)
+        guard all.count > limit else { return all.isEmpty ? [] : [all] }
+        return stride(from: 0, to: all.count, by: limit).map {
+            Array(all[$0 ..< min($0 + limit, all.count)])
+        }
+    }
+
     /// 解析基于 `AIProjection` 发起的 Decisions 响应（同时兼容数组 `answers` 与字典 `answers`）为 `ParsedDecisionEnvelope`。
     public static func parseProjectionDecisionsResponse(
         data: Data,
-        projection: AIProjection
+        projection: AIProjection,
+        expectedIDs: [Int]? = nil
     ) throws -> ParsedDecisionEnvelope {
         let items = try parseRawDecisionItems(from: data)
-
-        var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
-        var keepSlotIDs: [Int] = []
-
-        for item in items {
-            let trimmedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            let numericStr = (trimmedID.hasPrefix("S") || trimmedID.hasPrefix("s"))
-                ? String(trimmedID.dropFirst())
-                : trimmedID
-            guard let slotID = Int(numericStr) else { continue }
-            let slot = projection.slotsByID[slotID]
-            let isSentRawLine = AIInputCompletenessValidator.lineIndex(forRawLineID: slotID)
-                .map(projection.rawFallbackLineIndices.contains) == true
-            guard slot != nil || isSentRawLine else { continue }
-
-            let outcome = interpretDecisionOutcome(item)
-            switch outcome {
-            case let .boolean(shouldRedact, confidence):
-                if shouldRedact {
-                    let cat: SensitiveCategory = slot.map {
-                        $0.visualKind == .barcode ? .barcode : .face
-                    } ?? .custom
-                    slotHits.append(.init(slotID: slotID, category: cat, confidence: confidence))
-                } else if (1.0 - confidence) < 0.25 {
-                    keepSlotIDs.append(slotID)
-                }
-
-            case let .keep(confidence):
-                // 仅在高置信（≥ 0.85）确认属于误报时才允许取消本机预选，避免不确定猜测误撤真实人名。
-                if (1.0 - confidence) <= 0.15 {
-                    keepSlotIDs.append(slotID)
-                }
-
-            case let .redact(category, confidence):
-                slotHits.append(.init(slotID: slotID, category: category, confidence: confidence))
-
-            case .unknown:
-                continue
-            }
-        }
-
-        return ParsedDecisionEnvelope(
-            slotHits: slotHits,
+        let reconciled = DecisionEnvelopeParser.reconcileProjectionAnswers(
+            items,
+            projection: projection,
+            expectedIDs: expectedIDs
+        )
+        let envelope = ParsedDecisionEnvelope(
+            slotHits: reconciled.hits,
             spanHits: [],
             columnHits: [],
-            keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
-            parsedLayer: 1
+            keepSlotIDs: reconciled.keep,
+            parsedLayer: 1,
+            parseStatus: reconciled.status
         )
+        guard envelope.parseStatus.isUsable, expectedIDs != nil else { return envelope }
+        return DecisionEnvelopeParser.reconcile(envelope, projection: projection)
+    }
+
+    /// 核对 Decisions API 是否覆盖了本次发送的全部问题。响应中的额外字段不能替代缺项。
+    static func validateRawAnswerCoverage(
+        _ items: [ParsedRawDecisionItem],
+        expectedIDs: Set<String>
+    ) -> DecisionParseStatus {
+        var seen: Set<String> = []
+        var duplicates: [String] = []
+        for item in items {
+            let id = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard expectedIDs.contains(id) else {
+                return .invalid("决策 API 返回了未发送的问题 ID：\(id)")
+            }
+            if !seen.insert(id).inserted { duplicates.append(id) }
+        }
+        let missing = expectedIDs.subtracting(seen).sorted()
+        if !missing.isEmpty || !duplicates.isEmpty {
+            return .incomplete(
+                expectedIDs: expectedIDs.sorted().compactMap(Int.init),
+                missingIDs: missing.compactMap(Int.init),
+                duplicateIDs: duplicates.sorted().compactMap(Int.init)
+            )
+        }
+        return .complete
     }
 
     /// 为场景图中的所有待判候选节点与表格列构造批量 `questions` 数组。
@@ -398,7 +419,9 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
                     )
                 } else {
                     let redactProb = 1.0 - confidence
-                    if allowsExplicitKeepOverride, node?.defaultFastEnabled == true, redactProb < 0.25 {
+                    // Tier B 预选允许基于整页语境纠偏；非预选项仍需用户显式保留指令。
+                    let mayKeep = node?.defaultFastEnabled == true || allowsExplicitKeepOverride
+                    if mayKeep, redactProb < 0.25 {
                         decisions.append(
                             NodeDecision(
                                 nodeID: nodeID,
@@ -413,7 +436,8 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
 
             case let .keep(confidence):
                 let redactProb = 1.0 - confidence
-                if allowsExplicitKeepOverride, node?.defaultFastEnabled == true, redactProb < 0.25 {
+                let mayKeep = node?.defaultFastEnabled == true || allowsExplicitKeepOverride
+                if mayKeep, redactProb < 0.25 {
                     let fallbackCat = defaultVisualCategory(for: nodeID, node: node)
                     decisions.append(
                         NodeDecision(
@@ -452,13 +476,13 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
         let projection = input.aiProjection
-        let questions: [DecisionsQuestionItem]
+        let batches: [[DecisionsQuestionItem]]
         if let projection, projection.hasDecisionContent {
-            questions = Self.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
+            batches = Self.batchedQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
         } else {
-            questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+            batches = Self.batchedQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
         }
-        guard !questions.isEmpty else { return }
+        guard !batches.isEmpty else { return }
 
         let config: DecisionsAPIConfig
         if let override = input.decisionsAPIConfig {
@@ -466,7 +490,6 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         } else {
             config = await configProvider()
         }
-
         if case let .unavailable(reason) = evaluateAvailability(for: config) {
             continuation.yield(.degraded(reason))
             return
@@ -497,143 +520,130 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
             )
         }
 
-        // 遵循 OpenAI POST /v1/decisions 官方消息输入结构（含预脱敏 SoM 图像与结构化文本）。
-        var contentParts: [OpenAIDecisionContentPart] = [.text(promptText)]
-        if let somImage = input.somImageProvider?() {
-            let base64 = somImage.jpegData.base64EncodedString()
-            contentParts.append(.imageURL("data:image/jpeg;base64,\(base64)"))
-        }
-
-        let requestQuestions: [OpenAIDecisionQuestionPayload] = questions.map { item in
-            let isChoice = (item.type == "choice")
-            return OpenAIDecisionQuestionPayload(
-                name: item.id,
-                type: isChoice ? "choice" : "predicate",
-                instructions: item.question,
-                choices: isChoice ? Self.choiceOptionSpecs : nil
-            )
-        }
-
-        let payload = OpenAIDecisionsRequestPayload(
-            model: config.modelName.trimmingCharacters(in: .whitespacesAndNewlines),
-            input: .messages([OpenAIDecisionMessage(role: "user", content: contentParts)]),
-            questions: requestQuestions
-        )
-
         let endpointURL = Self.decisionsEndpointURL(base: baseURL)
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = TimeInterval(max(5, config.timeoutSeconds))
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        Self.applyBearerAuth(to: &request, apiKey: apiKey)
-
-        do {
-            request.httpBody = try JSONEncoder().encode(payload)
-            let (data, response) = try await session.data(for: request)
+        for (batchIndex, questions) in batches.enumerated() {
             if Task.isCancelled { return }
-            guard let http = response as? HTTPURLResponse else {
-                continuation.yield(.degraded(.semanticError(message: "云端决策端点返回非 HTTP 响应")))
-                return
+            let expectedIDs = Set(questions.map(\.id))
+            let requestQuestions: [OpenAIDecisionQuestionPayload] = questions.map { item in
+                let isChoice = (item.type == "choice")
+                return OpenAIDecisionQuestionPayload(
+                    name: item.id,
+                    type: isChoice ? "choice" : "predicate",
+                    instructions: item.question,
+                    choices: isChoice ? Self.choiceOptionSpecs : nil
+                )
             }
-            guard (200 ... 299).contains(http.statusCode) else {
-                let err = Self.mapHTTPError(statusCode: http.statusCode, data: data)
-                BlinkLog.redaction.error("openai decisions api http error \(http.statusCode): \(err.localizedDescription)")
-                if err == .rateLimited {
-                    continuation.yield(.degraded(.rateLimitedOrBusy))
-                } else {
-                    continuation.yield(.degraded(.semanticError(message: err.localizedDescription)))
-                }
+
+            // 预脱敏 gate 失败时必须阻断整个远程调用；不能退化为只发文本继续请求。
+            guard let somImage = input.somImageProvider?() else {
+                BlinkLog.redaction.error("openai decisions request blocked: pre-redacted SoM image unavailable")
+                continuation.yield(.degraded(.semanticError(message: DecisionsAPIError.preRedactionGateBlocked.localizedDescription)))
                 return
             }
 
-            if let projection, projection.hasDecisionContent {
-                let env = try Self.parseProjectionDecisionsResponse(data: data, projection: projection)
-                if !env.isEmpty {
-                    continuation.yield(.envelope(env))
+            var contentParts: [OpenAIDecisionContentPart] = [.text(promptText)]
+            contentParts.append(.imageURL("data:image/jpeg;base64,\(somImage.jpegData.base64EncodedString())"))
+            let payload = OpenAIDecisionsRequestPayload(
+                model: config.modelName.trimmingCharacters(in: .whitespacesAndNewlines),
+                input: .messages([OpenAIDecisionMessage(role: "user", content: contentParts)]),
+                questions: requestQuestions
+            )
+
+            var request = URLRequest(url: endpointURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = TimeInterval(max(5, config.timeoutSeconds))
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            Self.applyBearerAuth(to: &request, apiKey: apiKey)
+
+            do {
+                request.httpBody = try JSONEncoder().encode(payload)
+                let (data, response) = try await session.data(for: request)
+                if Task.isCancelled { return }
+                guard let http = response as? HTTPURLResponse else {
+                    continuation.yield(.degraded(.semanticError(message: "云端决策端点返回非 HTTP 响应")))
+                    return
                 }
-            } else {
-                let parsed = try Self.parseDecisionsResponse(
-                    data: data,
-                    sceneGraph: input.sceneGraph,
-                    allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
-                )
-                if !parsed.isEmpty {
-                    continuation.yield(.decisions(parsed))
+                guard (200 ... 299).contains(http.statusCode) else {
+                    let err = Self.mapHTTPError(statusCode: http.statusCode, data: data)
+                    BlinkLog.redaction.error("openai decisions api http error \(http.statusCode): \(err.localizedDescription)")
+                    if err == .rateLimited {
+                        continuation.yield(.degraded(.rateLimitedOrBusy))
+                    } else {
+                        continuation.yield(.degraded(.semanticError(message: err.localizedDescription)))
+                    }
+                    return
                 }
+
+                if Self.rawResponseHasTruncation(data) {
+                    continuation.yield(.degraded(.semanticError(message: "云端决策响应被截断，已保留当前结果，请重试")))
+                    return
+                }
+                if let projection, projection.hasDecisionContent {
+                    let env = try Self.parseProjectionDecisionsResponse(
+                        data: data,
+                        projection: projection,
+                        expectedIDs: questions.compactMap { Int($0.id.trimmingCharacters(in: CharacterSet(charactersIn: "Ss"))) }
+                    )
+                    if !env.parseStatus.isUsable {
+                        continuation.yield(.degraded(.semanticError(message: "云端决策响应不完整或格式非法（批次 \(batchIndex + 1)/\(batches.count)）：\(Self.describeParseStatus(env.parseStatus))")))
+                        return
+                    }
+                    if !env.isEmpty {
+                        continuation.yield(.envelope(env))
+                    }
+                } else {
+                    let rawItems = try Self.parseRawDecisionItems(from: data)
+                    let coverage = Self.validateRawAnswerCoverage(rawItems, expectedIDs: expectedIDs)
+                    guard coverage.isUsable else {
+                        continuation.yield(.degraded(.semanticError(message: "云端决策响应未覆盖全部问题：\(Self.describeParseStatus(coverage))")))
+                        return
+                    }
+                    let parsed = try Self.parseDecisionsResponse(
+                        data: data,
+                        sceneGraph: input.sceneGraph,
+                        allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+                    )
+                    if !parsed.isEmpty {
+                        continuation.yield(.decisions(parsed))
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch let urlError as URLError where urlError.code == .timedOut {
+                BlinkLog.redaction.warning("openai decisions api timed out")
+                continuation.yield(.degraded(.timeout))
+                return
+            } catch {
+                BlinkLog.redaction.error("openai decisions api failed: \(error.localizedDescription)")
+                continuation.yield(.degraded(.semanticError(message: error.localizedDescription)))
+                return
             }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch let urlError as URLError where urlError.code == .timedOut {
-            BlinkLog.redaction.warning("openai decisions api timed out")
-            continuation.yield(.degraded(.timeout))
-        } catch {
-            BlinkLog.redaction.error("openai decisions api failed: \(error.localizedDescription)")
-            continuation.yield(.degraded(.semanticError(message: error.localizedDescription)))
+        }
+    }
+
+    static func describeParseStatus(_ status: DecisionParseStatus) -> String {
+        switch status {
+        case .complete, .noFindings:
+            return "完整"
+        case let .invalid(message):
+            return message
+        case .truncated:
+            return "模型输出被截断"
+        case let .incomplete(expectedIDs, missingIDs, duplicateIDs):
+            if !duplicateIDs.isEmpty {
+                return "重复问题答案 \(duplicateIDs.sorted())"
+            }
+            if !missingIDs.isEmpty {
+                return "缺少问题答案 \(missingIDs.sorted())（期望 \(expectedIDs.count) 项）"
+            }
+            return "答案与发送问题不一致"
         }
     }
 
     // MARK: - 通用 Decisions 响应解析（兼容 OpenAI 数组格式与 Gemini 字典格式）
-
-    private enum InterpretedDecisionOutcome {
-        case boolean(shouldRedact: Bool, confidence: Float)
-        case keep(confidence: Float)
-        case redact(category: SensitiveCategory, confidence: Float)
-        case unknown
-    }
-
-    private static func interpretDecisionOutcome(_ item: ParsedRawDecisionItem) -> InterpretedDecisionOutcome {
-        let clampedConfidence = min(max(item.resolvedConfidence, 0.0), 1.0)
-        let normalizedType = item.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        // 1. 显式布尔答案（如 `answer: true/false`）
-        if let boolVal = item.boolAnswer {
-            return .boolean(shouldRedact: boolVal, confidence: clampedConfidence)
-        }
-
-        // 2. 显式字符串答案（`choice` / `answer` / `value` / `result`）
-        if let rawStr = item.stringAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !rawStr.isEmpty {
-            let lower = rawStr.lowercased()
-            if lower == "yes" || lower == "true" {
-                let conf = min(max(item.probability ?? item.noul ?? item.confidence ?? 1.0, 0.0), 1.0)
-                return .boolean(shouldRedact: true, confidence: conf)
-            }
-            if lower == "no" || lower == "false" {
-                // 当答复为 no/false 时，`confidence` 表示答复为否的置信度；若只有 P(yes) 的 probability，则 P(no) = 1 - probability。
-                let noConf: Float
-                if let explicitConf = item.confidence {
-                    noConf = explicitConf
-                } else if let probYes = item.probability ?? item.noul {
-                    noConf = probYes <= 0.5 ? (1.0 - probYes) : probYes
-                } else {
-                    noConf = 1.0
-                }
-                return .boolean(shouldRedact: false, confidence: min(max(noConf, 0.0), 1.0))
-            }
-            if lower == "keep" || lower == "safe" || lower == "none" || lower == "skip" {
-                return .keep(confidence: clampedConfidence)
-            }
-            if let category = DecisionEnvelopeParser.mapCategory(lower) {
-                return .redact(category: category, confidence: clampedConfidence)
-            }
-        }
-
-        // 3. 官方 `predicate` / `noul` 纯概率响应（仅返回 `probability: 0.94` 或 `noul: 0.94`，无 `answer` 字段）
-        if normalizedType == "predicate" || normalizedType == "noul" || item.noul != nil || item.probability != nil {
-            if let probTrue = item.noul ?? item.probability {
-                let p = min(max(probTrue, 0.0), 1.0)
-                if p >= 0.5 {
-                    return .boolean(shouldRedact: true, confidence: p)
-                } else {
-                    return .boolean(shouldRedact: false, confidence: 1.0 - p)
-                }
-            }
-        }
-
-        return .unknown
-    }
 
     /// 解析任意 OpenAI 数组式或 Gemini 字典式 Decisions JSON 响应为规范化的条目列表。
     static func parseRawDecisionItems(from data: Data) throws -> [ParsedRawDecisionItem] {
@@ -653,10 +663,23 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         guard let containerValue else {
             throw DecisionsAPIError.invalidResponse("missing answers/decisions field in response")
         }
+        if containerValue is NSNull {
+            throw DecisionsAPIError.invalidResponse("answers/decisions is null")
+        }
 
         // 形态 A：OpenAI 官方数组格式 `answers: [{"name": "S1", "type": "choice", "choice": "personName", ...}]`
-        if let array = containerValue as? [[String: Any]] {
-            return array.compactMap { parseSingleItemDictionary($0, fallbackID: nil) }
+        if let array = containerValue as? [Any] {
+            var items: [ParsedRawDecisionItem] = []
+            items.reserveCapacity(array.count)
+            for element in array {
+                guard let itemDict = element as? [String: Any],
+                      let parsed = parseSingleItemDictionary(itemDict, fallbackID: nil)
+                else {
+                    throw DecisionsAPIError.invalidResponse("answers 数组包含缺失 id 或答案字段的条目")
+                }
+                items.append(parsed)
+            }
+            return items
         }
 
         // 形态 B：Gemini 官方字典格式 `answers: {"S1": {"type": "choice", "choice": "personName", ...}}`
@@ -664,11 +687,12 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
             var items: [ParsedRawDecisionItem] = []
             items.reserveCapacity(map.count)
             for key in map.keys.sorted() {
-                if let itemDict = map[key] as? [String: Any],
-                   let parsed = parseSingleItemDictionary(itemDict, fallbackID: key)
-                {
-                    items.append(parsed)
+                guard let itemDict = map[key] as? [String: Any],
+                      let parsed = parseSingleItemDictionary(itemDict, fallbackID: key)
+                else {
+                    throw DecisionsAPIError.invalidResponse("answers 字典包含缺失答案字段的条目：\(key)")
                 }
+                items.append(parsed)
             }
             return items
         }
@@ -712,6 +736,15 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
         let noul = extractFloat(dict["noul"])
         let score = extractFloat(dict["score"])
 
+        // 置信度/概率字段存在但类型非法或越界时，不能静默回退成 1.0。
+        let numericKeys = ["confidence", "probability", "noul", "score"]
+        for key in numericKeys {
+            guard let raw = dict[key], !(raw is NSNull) else { continue }
+            guard let value = extractFloat(raw), value.isFinite, (0.0 ... 1.0).contains(value) else {
+                return nil
+            }
+        }
+
         // 若没有直接给出 `choice`/`answer`，但提供了 `probabilities` 字典（如 {"keep": 0.05, "personName": 0.95}），取最高概率项。
         var inferredChoiceProb: Float?
         if stringAnswer == nil, boolAnswer == nil,
@@ -729,6 +762,15 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
                 stringAnswer = bestKey
                 inferredChoiceProb = bestVal
             }
+        }
+
+        guard boolAnswer != nil
+            || (stringAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            || probability != nil
+            || noul != nil
+            || score != nil
+        else {
+            return nil
         }
 
         return ParsedRawDecisionItem(
@@ -879,6 +921,78 @@ public final class OpenAIDecisionsEngine: SemanticDecisionEngine, Sendable {
             message = ""
         }
         return .httpError(statusCode: statusCode, message: message)
+    }
+
+    enum InterpretedDecisionOutcome {
+        case boolean(shouldRedact: Bool, confidence: Float)
+        case keep(confidence: Float)
+        case redact(category: SensitiveCategory, confidence: Float)
+        case unknown
+    }
+
+    static func interpretDecisionOutcome(_ item: ParsedRawDecisionItem) -> InterpretedDecisionOutcome {
+        let clampedConfidence = min(max(item.resolvedConfidence, 0.0), 1.0)
+        let normalizedType = item.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // 1. 显式布尔答案（如 `answer: true/false`）
+        if let boolVal = item.boolAnswer {
+            return .boolean(shouldRedact: boolVal, confidence: clampedConfidence)
+        }
+
+        // 2. 显式字符串答案（`choice` / `answer` / `value` / `result`）
+        if let rawStr = item.stringAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !rawStr.isEmpty {
+            let lower = rawStr.lowercased()
+            if lower == "yes" || lower == "true" {
+                let conf = min(max(item.probability ?? item.noul ?? item.confidence ?? 1.0, 0.0), 1.0)
+                return .boolean(shouldRedact: true, confidence: conf)
+            }
+            if lower == "no" || lower == "false" {
+                // 当答复为 no/false 时，`confidence` 表示答复为否的置信度；若只有 P(yes) 的 probability，则 P(no) = 1 - probability。
+                let noConf: Float
+                if let explicitConf = item.confidence {
+                    noConf = explicitConf
+                } else if let probYes = item.probability ?? item.noul {
+                    // probability/noul 表示 P(yes)；no 的概率必须取其补数。
+                    noConf = 1.0 - probYes
+                } else {
+                    noConf = 1.0
+                }
+                return .boolean(shouldRedact: false, confidence: min(max(noConf, 0.0), 1.0))
+            }
+            if lower == "keep" || lower == "safe" || lower == "none" || lower == "skip" {
+                return .keep(confidence: clampedConfidence)
+            }
+            if let category = DecisionEnvelopeParser.mapCategory(lower) {
+                return .redact(category: category, confidence: clampedConfidence)
+            }
+        }
+
+        // 3. 官方 `predicate` / `noul` 纯概率响应（仅返回 `probability: 0.94` 或 `noul: 0.94`，无 `answer` 字段）
+        if normalizedType == "predicate" || normalizedType == "noul" || item.noul != nil || item.probability != nil {
+            if let probTrue = item.noul ?? item.probability {
+                let p = min(max(probTrue, 0.0), 1.0)
+                if p >= 0.5 {
+                    return .boolean(shouldRedact: true, confidence: p)
+                } else {
+                    return .boolean(shouldRedact: false, confidence: 1.0 - p)
+                }
+            }
+        }
+
+        return .unknown
+    }
+
+    static func rawResponseHasTruncation(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        for key in ["finish_reason", "stop_reason", "truncated"] {
+            if let reason = root[key] as? String,
+               ["length", "max_tokens", "max_output_tokens"].contains(reason.lowercased())
+            {
+                return true
+            }
+            if let truncated = root[key] as? Bool, truncated { return true }
+        }
+        return false
     }
 }
 

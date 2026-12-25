@@ -69,6 +69,11 @@ public final class RedactionSessionModel {
     private var activeOCRTask: Task<Void, Never>?
     @ObservationIgnored
     private var engineProbeTask: Task<Void, Never>?
+    /// 每次启动/取消打码都会递增；旧任务即使晚到回调，也不得覆盖当前任务状态。
+    @ObservationIgnored
+    private var redactionGeneration: UInt = 0
+    @ObservationIgnored
+    private var ocrGeneration: UInt = 0
 
     public init(
         document: CaptureDocument,
@@ -122,6 +127,7 @@ public final class RedactionSessionModel {
     /// 异步探测并更新当前语义引擎路由结果，便于辅助侧栏准确展示生效后端。
     public func refreshActiveEngineStatus() {
         engineProbeTask?.cancel()
+        let probeGeneration = redactionGeneration
         let settings = settingsStore.settings
         guard settings.aiRedactionEnabled else {
             activeEngineID = nil
@@ -140,7 +146,7 @@ public final class RedactionSessionModel {
         let preference = settings.aiEnginePreference
         engineProbeTask = Task { [weak self] in
             let decisionResolution = await router.resolveDecisionEngine(for: nil)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.redactionGeneration == probeGeneration else { return }
 
             switch decisionResolution {
             case let .resolved(engine):
@@ -151,13 +157,13 @@ public final class RedactionSessionModel {
                 if preference != .decisionsAPI,
                    case let .resolved(legacyEngine) = await router.resolveEngine(for: nil)
                 {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.redactionGeneration == probeGeneration else { return }
                     self.activeEngineID = legacyEngine.id
                     self.activeEngineDisplayName = legacyEngine.id.localizedDisplayName
                     self.isSemanticEngineReady = true
                     return
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.redactionGeneration == probeGeneration else { return }
                 self.activeEngineID = nil
                 if case .deviceNotEligible = reason {
                     self.activeEngineDisplayName = "快速通道守护中"
@@ -172,6 +178,8 @@ public final class RedactionSessionModel {
     /// 执行或重跑打码管线；`skipFastChannel = true` 时复用 OCR 缓存仅重跑语义通道，保留快速通道与用户手动勾选状态。
     public func runRedaction(skipFastChannel: Bool = false) {
         activeRedactionTask?.cancel()
+        redactionGeneration &+= 1
+        let generation = redactionGeneration
         refreshActiveEngineStatus()
 
         let preservedFastSuggestions: [RedactionSuggestion] = skipFastChannel
@@ -211,12 +219,14 @@ public final class RedactionSessionModel {
         activeRedactionTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isRunningRedaction = false
+                if self.redactionGeneration == generation {
+                    self.isRunningRedaction = false
+                }
             }
 
             do {
                 for try await event in self.pipeline.run(request) {
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.redactionGeneration == generation else { return }
 
                     switch event {
                     case let .ocrCompleted(result):
@@ -273,8 +283,11 @@ public final class RedactionSessionModel {
                     }
                 }
             } catch is CancellationError {
-                self.stageMessage = "已取消分析"
+                if self.redactionGeneration == generation {
+                    self.stageMessage = "已取消分析"
+                }
             } catch {
+                guard self.redactionGeneration == generation else { return }
                 BlinkLog.ui.error("assistant redaction pipeline failed: \(error.localizedDescription)")
                 self.degradeMessages.append("打码分析失败：\(error.localizedDescription)")
                 self.stageMessage = nil
@@ -285,6 +298,8 @@ public final class RedactionSessionModel {
     /// 独立执行结构化 OCR，供 OCR 页签按块选择与复制。
     public func runOCR() {
         activeOCRTask?.cancel()
+        ocrGeneration &+= 1
+        let generation = ocrGeneration
         isRunningOCR = true
 
         let image = document.frame.image
@@ -293,7 +308,11 @@ public final class RedactionSessionModel {
 
         activeOCRTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isRunningOCR = false }
+            defer {
+                if self.ocrGeneration == generation {
+                    self.isRunningOCR = false
+                }
+            }
             do {
                 let result: OCRResult
                 if let defaultPipeline = pipelineRef as? DefaultRedactionPipeline {
@@ -306,7 +325,7 @@ public final class RedactionSessionModel {
                         usesLanguageCorrection: true
                     )
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ocrGeneration == generation else { return }
                 self.syncOCRResult(result)
                 if self.editableOCRText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.stageMessage = "未识别到文字"
@@ -316,6 +335,7 @@ public final class RedactionSessionModel {
             } catch is CancellationError {
                 return
             } catch {
+                guard self.ocrGeneration == generation else { return }
                 BlinkLog.ui.error("assistant ocr failed: \(error.localizedDescription)")
                 self.degradeMessages.append("文字识别失败：\(error.localizedDescription)")
             }
@@ -442,16 +462,22 @@ public final class RedactionSessionModel {
         activeOCRTask = nil
         engineProbeTask?.cancel()
         engineProbeTask = nil
+        redactionGeneration &+= 1
+        ocrGeneration &+= 1
         isRunningRedaction = false
         isRunningOCR = false
     }
 
     private static func deduplicate(_ list: [RedactionSuggestion]) -> [RedactionSuggestion] {
-        var seen: Set<SuggestionID> = []
+        // 语义阶段后到的同 ID 项代表纠偏/取消，必须覆盖先到的快速通道元数据。
+        var indexByID: [SuggestionID: Int] = [:]
         var result: [RedactionSuggestion] = []
         result.reserveCapacity(list.count)
         for item in list {
-            if seen.insert(item.id).inserted {
+            if let index = indexByID[item.id] {
+                result[index] = item
+            } else {
+                indexByID[item.id] = result.count
                 result.append(item)
             }
         }

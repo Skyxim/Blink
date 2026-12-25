@@ -119,6 +119,7 @@ public final class OverlayController {
     /// 异步任务句柄（会话关闭或重跑时统一取消）。
     private var axQueryTask: Task<Void, Never>?
     private var redactionTask: Task<Void, Never>?
+    private var redactionGeneration: UInt = 0
     private var ocrCopyTask: Task<Void, Never>?
     /// 处于直达模式异步执行期（如直接 OCR 识别中）时锁定界面防止误拖。
     private var isRunningDirectAction = false
@@ -213,6 +214,7 @@ public final class OverlayController {
         axQueryTask = nil
         redactionTask?.cancel()
         redactionTask = nil
+        redactionGeneration &+= 1
         ocrCopyTask?.cancel()
         ocrCopyTask = nil
 
@@ -830,6 +832,7 @@ public final class OverlayController {
     private func cancelActiveRedaction() {
         redactionTask?.cancel()
         redactionTask = nil
+        redactionGeneration &+= 1
         toolbarPanel.setRedacting(false)
     }
 
@@ -1433,6 +1436,8 @@ public final class OverlayController {
     /// 选区确认或调整后在后台静默运行快速通道打码：不弹进度条、0 命中完全静默，同时预热 OCR 与快速检测缓存。
     private func performAutoFastRedaction(for document: CaptureDocument) {
         cancelActiveRedaction()
+        redactionGeneration &+= 1
+        let generation = redactionGeneration
         isAutoRedactionSuppressed = false
         toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
 
@@ -1457,7 +1462,7 @@ public final class OverlayController {
 
             do {
                 for try await event in self.redactionPipeline.run(request) {
-                    if Task.isCancelled || self.isDismissed { return }
+                    guard !Task.isCancelled, !self.isDismissed, self.redactionGeneration == generation else { return }
                     guard self.document?.id == document.id, self.document?.cropRect == targetCropRect else {
                         return
                     }
@@ -1520,6 +1525,8 @@ public final class OverlayController {
     private func performAIRedaction(preset: PromptPreset?, customDirective: String?) {
         guard let document else { return }
         redactionTask?.cancel()
+        redactionGeneration &+= 1
+        let generation = redactionGeneration
         isAutoRedactionSuppressed = false
         toolbarPanel.setAutoRedactToggleState(hasAutoRedaction: false, isSuppressed: false)
         if canvasView?.previewsOriginalWithoutRedactions == true {
@@ -1572,14 +1579,14 @@ public final class OverlayController {
         redactionTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if !self.isDismissed {
+                if !self.isDismissed, self.redactionGeneration == generation {
                     self.toolbarPanel.setRedacting(false)
                 }
             }
 
             do {
                 for try await event in self.redactionPipeline.run(request) {
-                    if Task.isCancelled || self.isDismissed { return }
+                    guard !Task.isCancelled, !self.isDismissed, self.redactionGeneration == generation else { return }
                     guard self.document?.id == document.id, self.document?.cropRect == targetCropRect else {
                         return
                     }
@@ -1638,7 +1645,7 @@ public final class OverlayController {
             } catch is CancellationError {
                 return
             } catch {
-                guard !self.isDismissed else { return }
+                guard !self.isDismissed, self.redactionGeneration == generation else { return }
                 BlinkLog.ui.error("overlay redaction failed: \(error.localizedDescription)")
                 self.toolbarPanel.showStatus(
                     "打码分析失败：\(error.localizedDescription)",
@@ -1975,11 +1982,15 @@ public final class OverlayController {
     }
 
     private static func deduplicateSuggestions(_ items: [RedactionSuggestion]) -> [RedactionSuggestion] {
-        var seen: Set<SuggestionID> = []
+        // 后到的语义纠偏必须覆盖先到的快速通道项，不能用 first-wins 丢弃取消/类别修正。
+        var indexByID: [SuggestionID: Int] = [:]
         var output: [RedactionSuggestion] = []
         output.reserveCapacity(items.count)
         for item in items {
-            if seen.insert(item.id).inserted {
+            if let index = indexByID[item.id] {
+                output[index] = item
+            } else {
+                indexByID[item.id] = output.count
                 output.append(item)
             }
         }

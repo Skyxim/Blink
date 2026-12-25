@@ -549,6 +549,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
             let effectiveTimeout = remaining < chunkSoftTimeout ? remaining : chunkSoftTimeout
             let outcome = await runSingleProjectionChunk(
                 chunk: chunk,
+                projection: activeProjection,
                 model: model,
                 input: input,
                 timeout: effectiveTimeout,
@@ -557,6 +558,11 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
 
             switch outcome {
             case let .envelope(env):
+                guard env.parseStatus.isUsable else {
+                    continuation.yield(.degraded(.semanticError(message: "端侧模型返回的决策结构不完整或非法")))
+                    abortedByFatalDegrade = true
+                    continue
+                }
                 if !env.isEmpty {
                     continuation.yield(.envelope(env))
                 }
@@ -577,6 +583,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
 
     private func runSingleProjectionChunk(
         chunk: AIProjectionChunk,
+        projection: AIProjection,
         model: SystemLanguageModel,
         input: SemanticDecisionInput,
         timeout: Duration,
@@ -618,10 +625,28 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
                 return resolvedDTO
             }
 
-            if let dto {
-                return .envelope(dto.toParsedEnvelope())
+            guard let dto else {
+                return .stopWithDegrade(.semanticError(message: "端侧模型返回空决策，无法确认是否无敏感内容"))
             }
-            return .envelope(ParsedDecisionEnvelope())
+            let envelope = dto.toParsedEnvelope()
+            guard envelope.parseStatus.isUsable else {
+                return .stopWithDegrade(.semanticError(message: "端侧模型返回的决策结构不完整或非法"))
+            }
+            // chunk.lineIndices 包含结构投影的语境行；只有 rawFallbackLineIndices 才是需要模型回答的原始后备行。
+            let expectedIDs = Set(chunk.slotIDs).union(
+                chunk.lineIndices.filter(projection.rawFallbackLineIndices.contains).map {
+                    AIInputCompletenessValidator.rawLineID(for: $0)
+                }
+            )
+            let reconciled = DecisionEnvelopeParser.reconcile(
+                envelope,
+                expectedIDs: expectedIDs,
+                requireComplete: true
+            )
+            guard reconciled.parseStatus.isUsable else {
+                return .stopWithDegrade(.semanticError(message: "端侧模型未覆盖本片段全部决策节点"))
+            }
+            return .envelope(reconciled)
         } catch {
             switch classifyError(error) {
             case .cancelled:
@@ -641,6 +666,7 @@ public final class FoundationModelsEngine: ReportingSemanticRedactionEngine, Sem
                     }
                     return await runSingleProjectionChunk(
                         chunk: chunk,
+                        projection: projection,
                         model: model,
                         input: input,
                         timeout: timeout,

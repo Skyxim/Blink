@@ -178,6 +178,7 @@ struct MultiBackendRedactionTests {
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.protocolClasses = [MockURLProtocol.self]
+        sessionConfig.urlCache = nil
         let session = URLSession(configuration: sessionConfig)
 
         let secretStore = InMemorySecretStore()
@@ -236,6 +237,64 @@ struct MultiBackendRedactionTests {
             #expect(true)
         } else {
             Issue.record("expected unavailable when modelName is empty")
+        }
+    }
+
+    @Test("OpenAICompatibleEngine 截断/空决策响应产生显式降级而非空命中")
+    func openAICompatibleTruncatedDecisionDegrades() async throws {
+        let hostToken = "mock-truncated-\(UUID().uuidString.lowercased()).local"
+        let baseURLString = "http://\(hostToken)/v1"
+        MockURLProtocol.register(host: hostToken) { request in
+            let content = #"{"person_name":[1]}"#
+            let payload: [String: Any] = [
+                "choices": [
+                    [
+                        "message": ["content": content],
+                        "finish_reason": "length",
+                    ],
+                ],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, data)
+        }
+        defer { MockURLProtocol.unregister(host: hostToken) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        sessionConfig.urlCache = nil
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: sessionConfig)
+        let config = OpenAICompatibleConfig(
+            provider: .custom,
+            baseURL: baseURLString,
+            modelName: "mock-model",
+            timeoutSeconds: 15
+        )
+        let engine = OpenAICompatibleEngine(
+            configProvider: { config },
+            secretStore: InMemorySecretStore(),
+            session: session,
+            chunkTokenBudget: 256
+        )
+        let input = SemanticDecisionInput(
+            sceneGraph: ScreenSceneGraph(
+                imageSize: .zero,
+                cropRect: PixelRect(x: 0, y: 0, width: 10, height: 10),
+                regions: [],
+                maskedLines: [],
+                candidateSpansByLine: [:],
+                candidatesByID: [:],
+                tableColumnsByID: [:]
+            ),
+            prompt: SemanticPromptBuilder.build(preset: BuiltInPromptPresets.general, customDirective: nil),
+            openAIConfig: config
+        )
+
+        // 通过纯解析入口验证 finish_reason=length 不会被当作合法决策。
+        let payload = #"{"choices":[{"message":{"content":"{\"person_name\":[1]}"},"finish_reason":"length"}]}"#
+        #expect(throws: OpenAICompatibleError.self) {
+            _ = try OpenAICompatibleEngine.extractCompletionContent(from: Data(payload.utf8))
         }
     }
 
@@ -309,6 +368,93 @@ struct MultiBackendRedactionTests {
         #expect(requestCounter.value >= 3)
         #expect(findings.count == requestCounter.value)
         #expect(concurrencyTracker.maxObserved <= 2)
+    }
+
+    @Test("OpenAICompatible 投影决策严格区分无命中、缺项与畸形 JSON")
+    func openAICompatibleProjectionDecisionStates() async throws {
+        let hostToken = "mock-projection-\(UUID().uuidString.lowercased()).local"
+        let baseURLString = "http://\(hostToken)/v1"
+        let requests = LockedCounter()
+        let responseContent = LockedString(#"{"person_name":[]}"#)
+        MockURLProtocol.register(host: hostToken) { request in
+            _ = requests.increment()
+            let payload: [String: Any] = [
+                "choices": [[
+                    "message": ["content": responseContent.get()],
+                    "finish_reason": "stop",
+                ]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, data)
+        }
+        defer { MockURLProtocol.unregister(host: hostToken) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        sessionConfig.urlCache = nil
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: sessionConfig)
+        let config = OpenAICompatibleConfig(
+            provider: .custom,
+            baseURL: baseURLString,
+            modelName: "mock-model",
+            timeoutSeconds: 15
+        )
+        let engine = OpenAICompatibleEngine(
+            configProvider: { config },
+            secretStore: InMemorySecretStore(),
+            session: session,
+            chunkTokenBudget: 256
+        )
+        let lines = [
+            OCRLine(index: 0, text: "联系人：张三", bounds: PixelRect(x: 20, y: 20, width: 220, height: 24)),
+        ]
+        let crop = PixelRect(x: 0, y: 0, width: 400, height: 120)
+        let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: CGSize(width: 400, height: 120), cropRect: crop)
+        let rule = RuleProjection.analyze(graph: graph, ocrLines: lines, config: .default)
+        let projection = AIProjection.build(graph: graph, ruleResult: rule, ocrLines: lines, visualDetections: [])
+        let input = SemanticDecisionInput(
+            sceneGraph: ScreenSceneGraph(
+                imageSize: .zero,
+                cropRect: crop,
+                regions: [],
+                maskedLines: [],
+                candidateSpansByLine: [:],
+                candidatesByID: [:],
+                tableColumnsByID: [:]
+            ),
+            textGraph: graph,
+            ruleProjection: rule,
+            aiProjection: projection,
+            prompt: SemanticPromptBuilder.build(preset: BuiltInPromptPresets.general, customDirective: nil),
+            openAIConfig: config
+        )
+
+        var degraded = false
+        for try await event in engine.decide(input) {
+            if case .degraded = event { degraded = true }
+        }
+        #expect(requests.value == 1)
+        // 兼容端点也不能把缺少本次发送槽位的响应当作无命中。
+        #expect(degraded)
+
+        let firstDegradeCount = requests.value
+        let completeContent = #"{"person_name":[1]}"#
+        responseContent.set(completeContent)
+        degraded = false
+        for try await event in engine.decide(input) {
+            if case .degraded = event { degraded = true }
+        }
+        #expect(!degraded)
+        #expect(requests.value > firstDegradeCount)
+
+        responseContent.set("这不是 JSON 决策")
+        degraded = false
+        for try await event in engine.decide(input) {
+            if case .degraded = event { degraded = true }
+        }
+        #expect(degraded)
     }
 
     // MARK: - SemanticEngineRouter & DegradeReason
@@ -522,6 +668,27 @@ private final class LockedStringList: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         items.append(value)
+    }
+}
+
+private final class LockedString: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ value: String) {
+        self.value = value
+    }
+
+    func set(_ newValue: String) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

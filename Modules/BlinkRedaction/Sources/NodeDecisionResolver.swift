@@ -127,7 +127,9 @@ public enum NodeDecisionResolver {
         thresholdPolicy: DecisionThresholdPolicy = .default,
         allowsExplicitKeepOverride: Bool = false,
         hasCustomDirective: Bool = false,
-        clipRect: PixelRect
+        clipRect: PixelRect,
+        existingEnabledArea: CGFloat = 0,
+        forceAreaProtected: Bool = false
     ) -> NodeDecisionResolutionResult {
         guard !decisions.isEmpty else {
             return NodeDecisionResolutionResult(suggestions: [])
@@ -174,8 +176,8 @@ public enum NodeDecisionResolver {
 
             switch decision.action {
             case .keep:
-                // 双重门禁（1）：必须存在用户显式保留指令。
-                guard allowsExplicitKeepOverride else { continue }
+                // Tier B 预选可由整页语义纠偏；非预选项仍必须存在用户显式保留指令。
+                guard allowsExplicitKeepOverride || node.defaultFastEnabled else { continue }
                 // 双重门禁（2）：高敏凭证、证件、金融/银行卡永不可被模型 `.keep` 豁免！
                 guard effectiveCategory.sensitivityLevel != .high,
                       decision.category.sensitivityLevel != .high,
@@ -233,8 +235,8 @@ public enum NodeDecisionResolver {
         var circuitBreakerTriggered = false
         let clipArea = max(1, clipRect.rect.width * clipRect.rect.height)
         if !hasCustomDirective {
-            let enabledArea = computeEnabledArea(in: redactSuggestions)
-            if enabledArea / clipArea > maxAutoEnabledAreaRatio {
+            let enabledArea = existingEnabledArea + computeEnabledArea(in: redactSuggestions)
+            if forceAreaProtected || enabledArea / clipArea > maxAutoEnabledAreaRatio {
                 circuitBreakerTriggered = true
                 redactSuggestions = redactSuggestions.map { item in
                     guard item.isEnabled else { return item }
@@ -362,7 +364,7 @@ public enum NodeDecisionResolver {
         return RedactionValidators.isHighEntropyToken(trimmed)
     }
 
-    private static func computeEnabledArea(in suggestions: [RedactionSuggestion]) -> CGFloat {
+    static func computeEnabledArea(in suggestions: [RedactionSuggestion]) -> CGFloat {
         var totalArea: CGFloat = 0
         for item in suggestions where item.isEnabled {
             for rect in item.regions {

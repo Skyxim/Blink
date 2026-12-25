@@ -263,9 +263,33 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
                     userPrompt: userPrompt,
                     maxTokens: dynamicMaxTokens
                 )
+                guard !rawOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    failedChunkCount += 1
+                    continue
+                }
                 let envelope = DecisionEnvelopeParser.parse(rawOutput)
-                if !envelope.isEmpty {
-                    continuation.yield(.envelope(envelope))
+                guard envelope.parseStatus.isUsable else {
+                    failedChunkCount += 1
+                    BlinkLog.redaction.warning("embedded mlx projection output was invalid: \(rawOutput.prefix(80))")
+                    continue
+                }
+                // chunk.lineIndices 包含结构投影的语境行；只有 rawFallbackLineIndices 才是需要模型回答的原始后备行。
+                let expectedIDs = Set(chunk.slotIDs).union(
+                    chunk.lineIndices.filter(projection.rawFallbackLineIndices.contains).map {
+                        AIInputCompletenessValidator.rawLineID(for: $0)
+                    }
+                )
+                let reconciled = DecisionEnvelopeParser.reconcile(
+                    envelope,
+                    expectedIDs: expectedIDs,
+                    requireComplete: true
+                )
+                guard reconciled.parseStatus.isUsable else {
+                    failedChunkCount += 1
+                    continue
+                }
+                if !reconciled.isEmpty {
+                    continuation.yield(.envelope(reconciled))
                 }
             } catch is CancellationError {
                 return
@@ -307,7 +331,16 @@ public final class MLXTextEngine: ReportingSemanticRedactionEngine, SemanticDeci
                     userPrompt: promptForAttempt,
                     maxTokens: decisionMaxOutputTokens
                 )
+                let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw DecisionGenerationError.unknownFailure
+                }
                 let parsed = CompactDecisionParser.parse(rawOutput)
+                if parsed.isEmpty,
+                   !["none", "null", "无", "[]", "{}"].contains(trimmed.lowercased())
+                {
+                    throw DecisionGenerationError.unknownFailure
+                }
                 return Self.filterParsedDecisions(
                     parsed,
                     sceneGraph: sceneGraph,

@@ -18,6 +18,24 @@ public struct ParsedSpanDecision: Sendable, Hashable {
     }
 }
 
+/// 决策响应解析状态：明确区分合法无命中与未完成/畸形输出，避免把失败静默当作安全。
+public enum DecisionParseStatus: Sendable, Hashable {
+    case complete
+    case noFindings
+    case invalid(String)
+    case truncated
+    case incomplete(expectedIDs: [Int], missingIDs: [Int], duplicateIDs: [Int])
+
+    public var isUsable: Bool {
+        switch self {
+        case .complete, .noFindings:
+            return true
+        case .invalid, .truncated, .incomplete:
+            return false
+        }
+    }
+}
+
 /// 经 L0–L2 容错解析后的结构化决策信封（进入 `DecisionVerifier` 执行 L3–L5 校验）。
 public struct ParsedDecisionEnvelope: Sendable, Hashable {
     public struct SlotHit: Sendable, Hashable {
@@ -50,19 +68,33 @@ public struct ParsedDecisionEnvelope: Sendable, Hashable {
     public let keepSlotIDs: [Int]
     /// 命中解析层级：`1` = 标准分组 JSON，`2` = 形态兼容/同义词回退，`0` = 无有效内容。
     public let parsedLayer: Int
+    /// 解析是否完整。非法/截断/缺项/重复响应不能被当作“无敏感内容”。
+    public let parseStatus: DecisionParseStatus
+    /// 无法定位或无法解释的条目数量，供管线上报降级，避免静默漏打码。
+    public let discardedEntryCount: Int
 
     public init(
         slotHits: [SlotHit] = [],
         spanHits: [ParsedSpanDecision] = [],
         columnHits: [ColumnHit] = [],
         keepSlotIDs: [Int] = [],
-        parsedLayer: Int = 0
+        parsedLayer: Int = 0,
+        parseStatus: DecisionParseStatus? = nil,
+        discardedEntryCount: Int = 0
     ) {
         self.slotHits = slotHits
         self.spanHits = spanHits
         self.columnHits = columnHits
         self.keepSlotIDs = keepSlotIDs
         self.parsedLayer = parsedLayer
+        if let parseStatus {
+            self.parseStatus = parseStatus
+        } else if !slotHits.isEmpty || !spanHits.isEmpty || !columnHits.isEmpty || !keepSlotIDs.isEmpty {
+            self.parseStatus = .complete
+        } else {
+            self.parseStatus = parsedLayer == 0 ? .invalid("未找到有效的决策 JSON") : .noFindings
+        }
+        self.discardedEntryCount = discardedEntryCount
     }
 
     public var isEmpty: Bool {
@@ -117,6 +149,11 @@ public enum DecisionEnvelopeParser {
         let cleaned = stripThinkingAndFences(rawOutput)
         guard !cleaned.isEmpty else { return ParsedDecisionEnvelope() }
 
+        // 只有紧凑决策文本才进入宽松兜底，解释性自然语言不得把正文数字误当成槽位。
+        let looseCandidateAllowed = cleaned.count <= 512
+            && (cleaned.contains("#") || cleaned.contains("N") || cleaned.contains("n")
+                || cleaned.contains(":") || cleaned.contains("："))
+
         // 提取首个括号配平的 JSON 对象或数组。
         if let jsonSnippet = extractFirstBalancedJSON(from: cleaned),
            let data = jsonSnippet.data(using: .utf8),
@@ -137,7 +174,116 @@ public enum DecisionEnvelopeParser {
         }
 
         // L2 文本兜底：解析诸如 "#1 person_name" 或 "人名: #1, #4"。
+        guard looseCandidateAllowed else {
+            return ParsedDecisionEnvelope(parsedLayer: 0, parseStatus: .invalid("模型输出不是可用的决策 JSON"))
+        }
         return parseLooseTextFallback(cleaned)
+    }
+
+    /// 基于真实发送的投影槽位校验完整性；列级答案覆盖其全部数据格，不要求每个单元格再回答。
+    public static func reconcile(
+        _ envelope: ParsedDecisionEnvelope,
+        projection: AIProjection,
+        requireComplete: Bool = true
+    ) -> ParsedDecisionEnvelope {
+        guard envelope.parseStatus.isUsable else { return envelope }
+        if !requireComplete { return envelope }
+        var expected = Set(projection.slotsByID.keys)
+        expected.formUnion(
+            projection.rawFallbackLineIndices.map { AIInputCompletenessValidator.rawLineID(for: $0) }
+        )
+        var answered: Set<Int> = []
+        var duplicates: Set<Int> = []
+        func record(_ id: Int) {
+            guard expected.contains(id) else { return }
+            if !answered.insert(id).inserted { duplicates.insert(id) }
+        }
+        envelope.slotHits.forEach { record($0.slotID) }
+        envelope.keepSlotIDs.forEach(record)
+        envelope.spanHits.compactMap(\.slotID).forEach(record)
+        for column in envelope.columnHits {
+            guard let resolved = projection.columnsByHandle[column.handle] else {
+                return ParsedDecisionEnvelope(
+                    slotHits: envelope.slotHits,
+                    spanHits: envelope.spanHits,
+                    columnHits: envelope.columnHits,
+                    keepSlotIDs: envelope.keepSlotIDs,
+                    parsedLayer: envelope.parsedLayer,
+                    parseStatus: .invalid("列决策引用了不存在的列句柄：\(column.handle)")
+                )
+            }
+            resolved.slotIDs.forEach(record)
+        }
+        let missing = expected.subtracting(answered).sorted()
+        if !duplicates.isEmpty || !missing.isEmpty {
+            return ParsedDecisionEnvelope(
+                slotHits: envelope.slotHits,
+                spanHits: envelope.spanHits,
+                columnHits: envelope.columnHits,
+                keepSlotIDs: envelope.keepSlotIDs,
+                parsedLayer: envelope.parsedLayer,
+                parseStatus: .incomplete(
+                    expectedIDs: expected.sorted(),
+                    missingIDs: missing,
+                    duplicateIDs: duplicates.sorted()
+                )
+            )
+        }
+        return envelope
+    }
+
+    /// 解析后按本次实际发送的槽位/原始行 ID 核对完整性；未知 ID 仅由 verifier 丢弃，不能代表漏答。
+    public static func reconcile(
+        _ envelope: ParsedDecisionEnvelope,
+        expectedIDs: Set<Int>,
+        requireComplete: Bool = true
+    ) -> ParsedDecisionEnvelope {
+        guard envelope.parseStatus.isUsable else { return envelope }
+        if !requireComplete { return envelope }
+        let expected = expectedIDs
+        var answered: Set<Int> = []
+        var duplicateIDs: Set<Int> = []
+        for hit in envelope.slotHits {
+            if expected.contains(hit.slotID) {
+                if !answered.insert(hit.slotID).inserted { duplicateIDs.insert(hit.slotID) }
+            }
+        }
+        for id in envelope.keepSlotIDs where expected.contains(id) {
+            if !answered.insert(id).inserted { duplicateIDs.insert(id) }
+        }
+        for span in envelope.spanHits {
+            guard let id = span.slotID, expected.contains(id) else { continue }
+            if !answered.insert(id).inserted { duplicateIDs.insert(id) }
+        }
+        for column in envelope.columnHits {
+            // 列级答案覆盖所有数据格；不参与槽位级完整性统计，但要求列句柄至少可识别。
+            if column.handle.isEmpty {
+                return ParsedDecisionEnvelope(
+                    slotHits: envelope.slotHits,
+                    spanHits: envelope.spanHits,
+                    columnHits: envelope.columnHits,
+                    keepSlotIDs: envelope.keepSlotIDs,
+                    parsedLayer: envelope.parsedLayer,
+                    parseStatus: .invalid("列决策句柄为空")
+                )
+            }
+        }
+        let missing = expected.subtracting(answered).sorted()
+        if !duplicateIDs.isEmpty || !missing.isEmpty {
+            return ParsedDecisionEnvelope(
+                slotHits: envelope.slotHits,
+                spanHits: envelope.spanHits,
+                columnHits: envelope.columnHits,
+                keepSlotIDs: envelope.keepSlotIDs,
+                parsedLayer: envelope.parsedLayer,
+                parseStatus: .incomplete(
+                    expectedIDs: expected.sorted(),
+                    missingIDs: missing,
+                    duplicateIDs: duplicateIDs.sorted()
+                )
+            )
+        }
+        return envelope
     }
 
     // MARK: - L0 清洗
@@ -211,13 +357,25 @@ public enum DecisionEnvelopeParser {
         "spans", "columns", "keep",
     ]
 
+    private struct GroupedParseResult {
+        let envelope: ParsedDecisionEnvelope
+        let recognizedCanonicalKey: Bool
+        let malformed: Bool
+    }
+
     private static func parseGroupedObject(_ dict: [String: Any]) -> ParsedDecisionEnvelope? {
+        guard let parsed = parseGroupedObjectStrict(dict) else { return nil }
+        return parsed.envelope
+    }
+
+    private static func parseGroupedObjectStrict(_ dict: [String: Any]) -> GroupedParseResult? {
         var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
         var spanHits: [ParsedSpanDecision] = []
         var columnHits: [ParsedDecisionEnvelope.ColumnHit] = []
         var keepSlotIDs: [Int] = []
         var recognizedCanonicalKey = false
         var recognizedAnyKey = false
+        var malformed = false
 
         for (rawKey, rawValue) in dict {
             let lowerKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -227,22 +385,37 @@ public enum DecisionEnvelopeParser {
 
             if lowerKey == "keep" || lowerKey == "保留" {
                 recognizedAnyKey = true
-                keepSlotIDs.append(contentsOf: extractIntList(from: rawValue))
+                if let values = extractIntListStrict(from: rawValue) {
+                    keepSlotIDs.append(contentsOf: values)
+                } else {
+                    malformed = true
+                }
                 continue
             }
 
             if lowerKey == "columns" || lowerKey == "列" {
                 recognizedAnyKey = true
-                if let arr = rawValue as? [Any] {
-                    for item in arr {
-                        if let str = item as? String, !str.trimmingCharacters(in: .whitespaces).isEmpty {
-                            columnHits.append(.init(handle: normalizeColumnHandle(str)))
-                        } else if let obj = item as? [String: Any],
-                                  let handleStr = (obj["column"] ?? obj["id"] ?? obj["handle"]) as? String
-                        {
-                            let cat = ((obj["type"] ?? obj["category"]) as? String).flatMap(mapCategory)
-                            columnHits.append(.init(handle: normalizeColumnHandle(handleStr), category: cat))
+                guard let arr = rawValue as? [Any] else {
+                    malformed = true
+                    continue
+                }
+                for item in arr {
+                    if let str = item as? String, !str.trimmingCharacters(in: .whitespaces).isEmpty {
+                        columnHits.append(.init(handle: normalizeColumnHandle(str)))
+                    } else if let obj = item as? [String: Any],
+                              let handleStr = (obj["column"] ?? obj["id"] ?? obj["handle"]) as? String,
+                              !handleStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        let category: SensitiveCategory?
+                        if let rawCategory = (obj["type"] ?? obj["category"]) as? String {
+                            category = mapCategory(rawCategory)
+                            if category == nil { malformed = true }
+                        } else {
+                            category = nil
                         }
+                        columnHits.append(.init(handle: normalizeColumnHandle(handleStr), category: category))
+                    } else {
+                        malformed = true
                     }
                 }
                 continue
@@ -250,20 +423,29 @@ public enum DecisionEnvelopeParser {
 
             if lowerKey == "spans" || lowerKey == "片段" || lowerKey == "findings" || lowerKey == "items" {
                 recognizedAnyKey = true
-                if let arr = rawValue as? [Any] {
-                    for item in arr {
-                        if let obj = item as? [String: Any] {
-                            let id = extractInt(from: obj["id"] ?? obj["slot"] ?? obj["slot_id"])
-                            let catStr = (obj["type"] ?? obj["category"] ?? obj["label"]) as? String ?? "other"
-                            let category = mapCategory(catStr) ?? .custom
-                            if let text = (obj["text"] ?? obj["exactText"] ?? obj["value"]) as? String,
-                               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            {
-                                spanHits.append(ParsedSpanDecision(slotID: id, text: text, category: category))
-                            } else if let id {
-                                slotHits.append(.init(slotID: id, category: category))
-                            }
-                        }
+                guard let arr = rawValue as? [Any] else {
+                    malformed = true
+                    continue
+                }
+                for item in arr {
+                    guard let obj = item as? [String: Any] else {
+                        malformed = true
+                        continue
+                    }
+                    let idValue = obj["id"] ?? obj["slot"] ?? obj["slot_id"]
+                    let id = extractInt(from: idValue)
+                    if idValue != nil && id == nil { malformed = true }
+                    let rawCategory = (obj["type"] ?? obj["category"] ?? obj["label"]) as? String
+                    let category = rawCategory.flatMap(mapCategory) ?? .custom
+                    let rawText = (obj["text"] ?? obj["exactText"] ?? obj["value"]) as? String
+                    if let text = rawText,
+                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        spanHits.append(ParsedSpanDecision(slotID: id, text: text, category: category))
+                    } else if let id, rawText == nil {
+                        slotHits.append(.init(slotID: id, category: category))
+                    } else {
+                        malformed = true
                     }
                 }
                 continue
@@ -271,11 +453,14 @@ public enum DecisionEnvelopeParser {
 
             if let category = mapCategory(rawKey) {
                 recognizedAnyKey = true
-                let ids = extractIntList(from: rawValue)
-                for id in ids {
+                guard let values = extractIntListStrict(from: rawValue) else {
+                    malformed = true
+                    continue
+                }
+                for id in values {
                     slotHits.append(.init(slotID: id, category: category))
                 }
-                // 兼容某些模型在类别数组里直接塞了字符串原文（如 {"person_name": ["张三"]}）。
+                // 兼容模型在类别数组里直接塞入原文；原文字符串保持 L2 候选，不再被静默丢弃。
                 if let arr = rawValue as? [Any] {
                     for item in arr {
                         if let str = item as? String, extractInt(from: str) == nil {
@@ -289,17 +474,43 @@ public enum DecisionEnvelopeParser {
             }
         }
 
-        // 空 JSON 对象 `{}` 是合法的「无敏感项」L1 响应。
+        // 空 JSON 对象 `{}` 是合法的“无敏感项”L1 响应；已知键的畸形值则必须明确失败。
         if dict.isEmpty {
-            return ParsedDecisionEnvelope(parsedLayer: 1)
+            return GroupedParseResult(
+                envelope: ParsedDecisionEnvelope(parsedLayer: 1, parseStatus: .noFindings),
+                recognizedCanonicalKey: true,
+                malformed: false
+            )
         }
         guard recognizedAnyKey else { return nil }
-        return ParsedDecisionEnvelope(
-            slotHits: deduplicateSlotHits(slotHits),
-            spanHits: spanHits,
-            columnHits: columnHits,
-            keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
-            parsedLayer: recognizedCanonicalKey ? 1 : 2
+        let layer = recognizedCanonicalKey ? 1 : 2
+        if malformed {
+            return GroupedParseResult(
+                envelope: ParsedDecisionEnvelope(
+                    slotHits: deduplicateSlotHits(slotHits),
+                    spanHits: spanHits,
+                    columnHits: columnHits,
+                    keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
+                    parsedLayer: layer,
+                    parseStatus: .invalid("决策 JSON 包含非法类型或空片段"),
+                    discardedEntryCount: 1
+                ),
+                recognizedCanonicalKey: recognizedCanonicalKey,
+                malformed: true
+            )
+        }
+        let hasFindings = !slotHits.isEmpty || !spanHits.isEmpty || !columnHits.isEmpty || !keepSlotIDs.isEmpty
+        return GroupedParseResult(
+            envelope: ParsedDecisionEnvelope(
+                slotHits: deduplicateSlotHits(slotHits),
+                spanHits: spanHits,
+                columnHits: columnHits,
+                keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
+                parsedLayer: layer,
+                parseStatus: hasFindings ? .complete : .noFindings
+            ),
+            recognizedCanonicalKey: recognizedCanonicalKey,
+            malformed: false
         )
     }
 
@@ -308,24 +519,35 @@ public enum DecisionEnvelopeParser {
     private static func parseCompatibleDictionary(_ dict: [String: Any]) -> ParsedDecisionEnvelope? {
         var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
         var keepSlotIDs: [Int] = []
+        var malformed = false
+        var recognizedIDKey = false
 
         for (rawKey, rawValue) in dict {
             guard let id = extractInt(from: rawKey) else { continue }
-            if let str = rawValue as? String {
-                let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if lower == "keep" || lower == "保留" {
-                    keepSlotIDs.append(id)
-                } else if let cat = mapCategory(str) {
-                    slotHits.append(.init(slotID: id, category: cat))
-                }
+            recognizedIDKey = true
+            guard let str = rawValue as? String else {
+                malformed = true
+                continue
+            }
+            let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "keep" || lower == "保留" {
+                keepSlotIDs.append(id)
+            } else if let cat = mapCategory(str) {
+                slotHits.append(.init(slotID: id, category: cat))
+            } else {
+                malformed = true
             }
         }
 
-        guard !slotHits.isEmpty || !keepSlotIDs.isEmpty else { return nil }
+        guard recognizedIDKey else { return nil }
+        let hasFindings = !slotHits.isEmpty || !keepSlotIDs.isEmpty
         return ParsedDecisionEnvelope(
             slotHits: deduplicateSlotHits(slotHits),
             keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
-            parsedLayer: 2
+            parsedLayer: 2,
+            parseStatus: malformed
+                ? .invalid("兼容决策字典包含无法识别的值")
+                : (hasFindings ? .complete : .noFindings)
         )
     }
 
@@ -333,13 +555,18 @@ public enum DecisionEnvelopeParser {
         var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
         var spanHits: [ParsedSpanDecision] = []
         var keepSlotIDs: [Int] = []
+        var malformed = false
 
         for item in array {
             if let obj = item as? [String: Any] {
                 let id = extractInt(from: obj["id"] ?? obj["slot"] ?? obj["node"])
                 let actionStr = (obj["action"] as? String)?.lowercased()
-                if actionStr == "keep", let id {
-                    keepSlotIDs.append(id)
+                if actionStr == "keep" {
+                    if let id {
+                        keepSlotIDs.append(id)
+                    } else {
+                        malformed = true
+                    }
                     continue
                 }
                 let catStr = (obj["type"] ?? obj["category"] ?? obj["label"]) as? String ?? "other"
@@ -350,89 +577,218 @@ public enum DecisionEnvelopeParser {
                     spanHits.append(ParsedSpanDecision(slotID: id, text: text, category: category))
                 } else if let id {
                     slotHits.append(.init(slotID: id, category: category))
+                } else {
+                    malformed = true
                 }
             } else if let str = item as? String {
-                parseLooseToken(str, slotHits: &slotHits, keepSlotIDs: &keepSlotIDs)
+                parseLooseToken(str, slotHits: &slotHits, keepSlotIDs: &keepSlotIDs, malformed: &malformed)
+            } else {
+                malformed = true
             }
         }
 
-        guard !slotHits.isEmpty || !spanHits.isEmpty || !keepSlotIDs.isEmpty else { return nil }
+        let hasFindings = !slotHits.isEmpty || !spanHits.isEmpty || !keepSlotIDs.isEmpty
+        if !hasFindings && !malformed { return nil }
         return ParsedDecisionEnvelope(
             slotHits: deduplicateSlotHits(slotHits),
             spanHits: spanHits,
             keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
-            parsedLayer: 2
+            parsedLayer: 2,
+            parseStatus: malformed
+                ? .invalid("兼容决策数组包含无法识别的条目")
+                : (hasFindings ? .complete : .noFindings)
         )
     }
 
     private static func parseLooseTextFallback(_ text: String) -> ParsedDecisionEnvelope {
         var slotHits: [ParsedDecisionEnvelope.SlotHit] = []
         var keepSlotIDs: [Int] = []
+        var malformed = false
 
         let parts = text.components(separatedBy: CharacterSet(charactersIn: ",\n;，；"))
-        for part in parts {
-            parseLooseToken(part, slotHits: &slotHits, keepSlotIDs: &keepSlotIDs)
+        for part in parts where !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            parseLooseToken(part, slotHits: &slotHits, keepSlotIDs: &keepSlotIDs, malformed: &malformed)
         }
 
-        let layer = (!slotHits.isEmpty || !keepSlotIDs.isEmpty) ? 2 : 0
+        let hasFindings = !slotHits.isEmpty || !keepSlotIDs.isEmpty
+        if !hasFindings && !malformed {
+            return ParsedDecisionEnvelope(
+                parsedLayer: 0,
+                parseStatus: .invalid("模型输出不是可用的决策 JSON")
+            )
+        }
         return ParsedDecisionEnvelope(
             slotHits: deduplicateSlotHits(slotHits),
             keepSlotIDs: Array(Set(keepSlotIDs)).sorted(),
-            parsedLayer: layer
+            parsedLayer: 2,
+            parseStatus: malformed
+                ? .invalid("模型输出包含无法识别的决策片段")
+                : (hasFindings ? .complete : .noFindings),
+            discardedEntryCount: malformed ? 1 : 0
         )
     }
 
     private static func parseLooseToken(
         _ raw: String,
         slotHits: inout [ParsedDecisionEnvelope.SlotHit],
-        keepSlotIDs: inout [Int]
+        keepSlotIDs: inout [Int],
+        malformed: inout Bool
     ) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard let idRegex = try? NSRegularExpression(pattern: #"(?:#|\[#|N)?(\d{1,9})\]?"#, options: []),
-              let match = idRegex.firstMatch(in: trimmed, options: [], range: NSRange(trimmed.startIndex ..< trimmed.endIndex, in: trimmed)),
-              let idRange = Range(match.range(at: 1), in: trimmed),
+        // 只在整段就是明确决策 token（可选 keep 前缀 + #/N 编号 + 已知类别）时接受，
+        // 避免把模型解释文字中的普通数字误识别为槽位号。
+        let pattern = #"^(?:(keep|保留)\s*[:：-]?\s*)?(?:#|N|n)?(\d{1,9})(?:\s*[:：-]?\s*(.+))?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(trimmed.startIndex ..< trimmed.endIndex, in: trimmed)),
+              let idRange = Range(match.range(at: 2), in: trimmed),
               let id = Int(trimmed[idRange])
         else {
+            malformed = true
             return
         }
 
-        let lower = trimmed.lowercased()
-        if trimmed.hasPrefix("-") || lower.contains("keep") || trimmed.contains("保留") {
+        let keepMarker = Range(match.range(at: 1), in: trimmed).map { String(trimmed[$0]).lowercased() }
+        if keepMarker != nil || trimmed.hasPrefix("-") {
             keepSlotIDs.append(id)
             return
         }
-
-        let remainder = trimmed
-            .replacingOccurrences(of: String(trimmed[Range(match.range, in: trimmed)!]), with: "")
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":：()（）-")))
-        let category = mapCategory(remainder) ?? .custom
-        slotHits.append(.init(slotID: id, category: category, confidence: mapCategory(remainder) != nil ? 0.90 : 0.60))
+        guard let categoryRange = Range(match.range(at: 3), in: trimmed) else {
+            malformed = true
+            return
+        }
+        let categoryRaw = String(trimmed[categoryRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let category = mapCategory(categoryRaw) else {
+            malformed = true
+            return
+        }
+        slotHits.append(.init(slotID: id, category: category, confidence: 0.90))
     }
 
-    // MARK: - 数值提取辅助
+    // MARK: - 数值提取辅助与响应完整性核对
 
     private static func extractInt(from value: Any?) -> Int? {
+        guard let value, !(value is NSNull) else { return nil }
+        if let bool = value as? NSNumber, CFGetTypeID(bool) == CFBooleanGetTypeID() {
+            return nil
+        }
         if let intVal = value as? Int { return intVal }
-        if let num = value as? NSNumber { return num.intValue }
+        if let num = value as? NSNumber {
+            let doubleValue = num.doubleValue
+            guard doubleValue.isFinite, doubleValue.rounded() == doubleValue,
+                  doubleValue >= 0, doubleValue <= Double(Int.max)
+            else {
+                return nil
+            }
+            return num.intValue
+        }
         if let str = value as? String {
             let trimmed = str.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#[]")))
-            if let parsed = Int(trimmed) { return parsed }
+            if let parsed = Int(trimmed) { return parsed >= 0 ? parsed : nil }
             if trimmed.hasPrefix("N") || trimmed.hasPrefix("n"), let parsed = Int(trimmed.dropFirst()) {
-                return parsed
+                return parsed >= 0 ? parsed : nil
             }
         }
         return nil
     }
 
-    private static func extractIntList(from value: Any) -> [Int] {
+    private static func extractIntListStrict(from value: Any) -> [Int]? {
         if let arr = value as? [Any] {
-            return arr.compactMap(extractInt(from:))
+            var result: [Int] = []
+            for item in arr {
+                guard let id = extractInt(from: item) else { return nil }
+                result.append(id)
+            }
+            return result
         }
-        if let single = extractInt(from: value) {
-            return [single]
+        guard let single = extractInt(from: value) else { return nil }
+        return [single]
+    }
+
+    /// 将 Decisions API 的原始答案与本次发送的问题 ID 对齐。缺项/重复/未知/非法答案全部拒绝，
+    /// 合法空答案只对应“全部明确 keep”，不能与空响应混淆。
+    static func reconcileProjectionAnswers(
+        _ items: [ParsedRawDecisionItem],
+        projection: AIProjection,
+        expectedIDs: [Int]? = nil
+    ) -> (hits: [ParsedDecisionEnvelope.SlotHit], keep: [Int], status: DecisionParseStatus) {
+        // 实际执行路径传入 expectedIDs；静态解析未传时仍按整份投影校验，避免缺项被当作无命中。
+        let expected = expectedIDs.map(Set.init) ?? Set(projection.slotsByID.keys).union(
+            projection.rawFallbackLineIndices.map { AIInputCompletenessValidator.rawLineID(for: $0) }
+        )
+        var seen: Set<Int> = []
+        var duplicateIDs: Set<Int> = []
+        var hits: [ParsedDecisionEnvelope.SlotHit] = []
+        var keep: [Int] = []
+
+        for item in items {
+            let trimmedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let numericStr = (trimmedID.hasPrefix("S") || trimmedID.hasPrefix("s"))
+                ? String(trimmedID.dropFirst())
+                : trimmedID
+            guard let slotID = Int(numericStr), slotID >= 0 else {
+                return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("决策答案包含非法问题 ID：\(item.id)"))
+            }
+            guard expected.contains(slotID) else {
+                return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("决策答案引用了未发送的问题 ID：S\(slotID)"))
+            }
+            guard seen.insert(slotID).inserted else {
+                duplicateIDs.insert(slotID)
+                continue
+            }
+
+            let isRawLine = AIInputCompletenessValidator.lineIndex(forRawLineID: slotID)
+                .map(projection.rawFallbackLineIndices.contains) == true
+            guard projection.slotsByID[slotID] != nil || isRawLine else {
+                return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("决策答案引用了不存在的槽位 S\(slotID)"))
+            }
+
+            let outcome = OpenAIDecisionsEngine.interpretDecisionOutcome(item)
+            switch outcome {
+            case let .boolean(shouldRedact, confidence):
+                if shouldRedact {
+                    let category: SensitiveCategory = projection.slotsByID[slotID].map {
+                        $0.visualKind == .barcode ? .barcode : .face
+                    } ?? .custom
+                    hits.append(.init(slotID: slotID, category: category, confidence: confidence))
+                } else if (1.0 - confidence) < 0.25 {
+                    keep.append(slotID)
+                } else {
+                    return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("问题 S\(slotID) 的否定答案置信度不足"))
+                }
+            case let .keep(confidence):
+                if (1.0 - confidence) <= 0.15 {
+                    keep.append(slotID)
+                } else {
+                    return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("问题 S\(slotID) 的 keep 置信度不足"))
+                }
+            case let .redact(category, confidence):
+                hits.append(.init(slotID: slotID, category: category, confidence: confidence))
+            case .unknown:
+                return (deduplicateSlotHits(hits), Array(Set(keep)).sorted(), .invalid("问题 S\(slotID) 缺少可解释的决策答案"))
+            }
         }
-        return []
+
+        let missing = expected.subtracting(seen).sorted()
+        if !duplicateIDs.isEmpty {
+            return (
+                deduplicateSlotHits(hits),
+                Array(Set(keep)).sorted(),
+                .incomplete(expectedIDs: expected.sorted(), missingIDs: missing, duplicateIDs: duplicateIDs.sorted())
+            )
+        }
+        if !missing.isEmpty {
+            return (
+                deduplicateSlotHits(hits),
+                Array(Set(keep)).sorted(),
+                .incomplete(expectedIDs: expected.sorted(), missingIDs: missing, duplicateIDs: [])
+            )
+        }
+        return (
+            deduplicateSlotHits(hits),
+            Array(Set(keep)).sorted(),
+            (hits.isEmpty && keep.isEmpty) ? .noFindings : .complete
+        )
     }
 
     private static func normalizeColumnHandle(_ raw: String) -> String {

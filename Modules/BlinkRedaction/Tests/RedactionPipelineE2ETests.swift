@@ -247,6 +247,50 @@ struct RedactionPipelineE2ETests {
         #expect(rerunStages == [.semantic])
     }
 
+    @Test("缓存按配置失效且视觉检测失败显式降级")
+    func pipelineCacheConfigFingerprintAndVisualFailureDegrade() async throws {
+        let ocrStub = CountingOCRServiceStub(lines: [
+            OCRLine(index: 0, text: "联系人张三", bounds: PixelRect(x: 20, y: 20, width: 180, height: 24)),
+        ])
+        let failingVisual = FailingVisualDetector()
+        let pipeline = DefaultRedactionPipeline(
+            ocrService: ocrStub,
+            visualDetector: failingVisual,
+            semanticEngine: nil
+        )
+        let image = Self.renderTextImage(size: CGSize(width: 300, height: 120), lines: [])
+        let crop = PixelRect(x: 0, y: 0, width: 300, height: 120)
+        let docID = UUID()
+
+        var degrades: [DegradeReason] = []
+        for try await event in pipeline.run(
+            RedactionRequest(
+                documentID: docID,
+                image: image,
+                cropRect: crop,
+                config: .default,
+                skipFastChannel: false
+            )
+        ) {
+            if case let .degraded(reason) = event { degrades.append(reason) }
+        }
+        #expect(await ocrStub.callCount == 1)
+        #expect(degrades.contains { $0.localizedMessage.contains("视觉敏感项检测失败") })
+
+        var secondConfig = RedactionConfig.default
+        secondConfig.detectFaces = false
+        for try await _ in pipeline.run(
+            RedactionRequest(
+                documentID: docID,
+                image: image,
+                cropRect: crop,
+                config: secondConfig,
+                skipFastChannel: true
+            )
+        ) {}
+        #expect(await ocrStub.callCount == 2)
+    }
+
     @Test("前置噪音过滤后若无剩余文本行，主管线直接跳过语义推理不调用模型")
     func pipelineSkipsSemanticInferenceWhenAllLinesFilteredOut() async throws {
         // 第 0 行是纯密钥（占位替换为 ⟦R1⟧），其余为空白、纯标点与单字符 ASCII 噪音。
@@ -313,6 +357,12 @@ private actor CountingOCRServiceStub: OCRService {
 private struct EmptyVisualDetectorStub: VisualDetector {
     func detect(in image: CGImage, cropRect: PixelRect, config: RedactionConfig) async throws -> [VisualDetection] {
         []
+    }
+}
+
+private struct FailingVisualDetector: VisualDetector {
+    func detect(in image: CGImage, cropRect: PixelRect, config: RedactionConfig) async throws -> [VisualDetection] {
+        throw URLError(.cannotDecodeContentData)
     }
 }
 

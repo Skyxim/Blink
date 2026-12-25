@@ -18,14 +18,44 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         let cropWidth: Int
         let cropHeight: Int
         let languages: [String]
+        /// OCR/快速通道缓存必须随检测开关和规则配置失效，避免重跑复用旧配置结果。
+        let configFingerprint: Int
 
-        init(documentID: UUID, cropRect: PixelRect, languages: [String]) {
+        init(documentID: UUID, cropRect: PixelRect, config: RedactionConfig) {
             self.documentID = documentID
             cropX = Int(cropRect.rect.minX.rounded())
             cropY = Int(cropRect.rect.minY.rounded())
             cropWidth = Int(cropRect.rect.width.rounded())
             cropHeight = Int(cropRect.rect.height.rounded())
-            self.languages = languages
+            languages = config.ocrLanguages
+            configFingerprint = Self.fingerprint(config)
+        }
+
+        private static func fingerprint(_ config: RedactionConfig) -> Int {
+            var hasher = Hasher()
+            hasher.combine(config.detectFaces)
+            hasher.combine(config.detectBarcodes)
+            hasher.combine(config.detectPhones)
+            hasher.combine(config.detectEmails)
+            hasher.combine(config.detectIDNumbers)
+            hasher.combine(config.detectPersonNames)
+            hasher.combine(config.detectAddresses)
+            hasher.combine(config.detectOrganizations)
+            hasher.combine(config.detectBankCards)
+            hasher.combine(config.detectFinancialAmounts)
+            hasher.combine(config.detectLicensePlates)
+            hasher.combine(config.detectPublicIPAddresses)
+            hasher.combine(config.detectPrivateIPAddresses)
+            hasher.combine(config.detectMACAddresses)
+            hasher.combine(config.detectURLs)
+            hasher.combine(config.detectCredentials)
+            hasher.combine(config.customKeywords)
+            hasher.combine(config.customRegexPatterns)
+            hasher.combine(config.enableNaturalLanguageNER)
+            hasher.combine(config.enableIPByDefault)
+            hasher.combine(config.defaultTextRedactionStyle)
+            hasher.combine(config.unifyRedactionStyle)
+            return hasher.finalize()
         }
     }
 
@@ -89,8 +119,14 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         cropRect: PixelRect,
         languages: [String]
     ) -> ScreenTextGraph? {
-        let key = OCRCacheKey(documentID: documentID, cropRect: cropRect, languages: languages)
-        return cache[key]?.textGraph
+        cache.first { key, _ in
+            key.documentID == documentID
+                && key.languages == languages
+                && key.cropX == Int(cropRect.rect.minX.rounded())
+                && key.cropY == Int(cropRect.rect.minY.rounded())
+                && key.cropWidth == Int(cropRect.rect.width.rounded())
+                && key.cropHeight == Int(cropRect.rect.height.rounded())
+        }?.value.textGraph
     }
 
     /// 查询当前是否已为指定 `(documentID, cropRect, languages)` 缓存了 `ScreenSceneGraph`（便于诊断与单测验证）。
@@ -99,8 +135,14 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         cropRect: PixelRect,
         languages: [String]
     ) -> ScreenSceneGraph? {
-        let key = OCRCacheKey(documentID: documentID, cropRect: cropRect, languages: languages)
-        return cache[key]?.sceneGraph
+        cache.first { key, _ in
+            key.documentID == documentID
+                && key.languages == languages
+                && key.cropX == Int(cropRect.rect.minX.rounded())
+                && key.cropY == Int(cropRect.rect.minY.rounded())
+                && key.cropWidth == Int(cropRect.rect.width.rounded())
+                && key.cropHeight == Int(cropRect.rect.height.rounded())
+        }?.value.sceneGraph
     }
 
     /// 清理指定文档或全部 OCR 缓存（文档关闭或选区重置时调用）。
@@ -169,7 +211,7 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         let cacheKey = OCRCacheKey(
             documentID: request.documentID,
             cropRect: effectiveCropRect,
-            languages: request.config.ocrLanguages
+            config: request.config
         )
 
         var ocrResult = OCRResult(imageSize: fullSize, lines: [])
@@ -209,14 +251,19 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             let visualDetectorRef = visualDetector
 
             // 并行执行视觉检测（除非跳过快速通道）与 Vision OCR。
-            async let visualTask: [VisualDetection] = request.skipFastChannel
-                ? []
-                : runVisualDetectionSafely(
-                    detector: visualDetectorRef,
-                    image: request.image,
-                    cropRect: effectiveCropRect,
-                    config: request.config
-                )
+            async let visualOutcome: Result<[VisualDetection], Error> = request.skipFastChannel
+                ? .success([])
+                : {
+                    do {
+                        return .success(try await visualDetectorRef.detect(
+                            in: request.image,
+                            cropRect: effectiveCropRect,
+                            config: request.config
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
 
             async let ocrTask: Result<OCRResult, Error> = {
                 do {
@@ -232,8 +279,18 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                 }
             }()
 
-            let visualDetections = await visualTask
+            let resolvedVisualOutcome = await visualOutcome
             let ocrOutcome = await ocrTask
+            let visualDetections: [VisualDetection]
+            switch resolvedVisualOutcome {
+            case let .success(detections):
+                visualDetections = detections
+            case let .failure(error):
+                if error is CancellationError { return }
+                BlinkLog.redaction.error("visual detector failed: \(error.localizedDescription)")
+                continuation.yield(.degraded(.semanticError(message: "视觉敏感项检测失败：\(error.localizedDescription)；人脸、头像与二维码可能漏打码，请人工检查")))
+                visualDetections = []
+            }
             cachedVisualDetections = visualDetections
 
             if Task.isCancelled { return }
@@ -390,22 +447,6 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
             unlocatedFindings: unlocatedFindings
         )
         continuation.yield(.finished(summary))
-    }
-
-    private func runVisualDetectionSafely(
-        detector: any VisualDetector,
-        image: CGImage,
-        cropRect: PixelRect,
-        config: RedactionConfig
-    ) async -> [VisualDetection] {
-        do {
-            return try await detector.detect(in: image, cropRect: cropRect, config: config)
-        } catch is CancellationError {
-            return []
-        } catch {
-            BlinkLog.redaction.error("visual detector failed: \(error.localizedDescription)")
-            return []
-        }
     }
 
     private func runSemanticStage(
@@ -655,6 +696,8 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
         }
 
         var emittedSemanticIDs: Set<SuggestionID> = []
+        var enabledSemanticArea: CGFloat = 0
+        var areaCircuitOpen = false
         let hasCustomDirective = decisionInput.prompt.customDirective != nil
 
         do {
@@ -669,6 +712,9 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                         continue
                     }
 
+                    let fastEnabledArea = NodeDecisionResolver.computeEnabledArea(
+                        in: fastSuggestionsByID.values.filter(\.isEnabled)
+                    )
                     let verified = DecisionVerifier.verify(
                         envelope: envelope,
                         projection: projection,
@@ -680,9 +726,12 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                         thresholdPolicy: decisionInput.thresholdPolicy,
                         allowsExplicitKeepOverride: decisionInput.allowsExplicitKeepOverride,
                         customDirective: decisionInput.prompt.customDirective,
-                        clipRect: clipRect
+                        clipRect: clipRect,
+                        existingEnabledArea: fastEnabledArea + enabledSemanticArea,
+                        forceAreaProtected: areaCircuitOpen
                     )
-
+                    areaCircuitOpen = areaCircuitOpen || verified.areaCircuitBreakerTriggered
+                    enabledSemanticArea += DecisionVerifier.computeEnabledArea(in: verified.suggestions)
                     var outgoingBatch: [RedactionSuggestion] = []
 
                     // 1. 输出新校验通过的 AI 建议。
@@ -748,6 +797,9 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
 
                 case let .decisions(batch):
                     guard !batch.isEmpty else { continue }
+                    let fastEnabledArea = NodeDecisionResolver.computeEnabledArea(
+                        in: fastSuggestionsByID.values.filter(\.isEnabled)
+                    )
                     let resolved = NodeDecisionResolver.resolve(
                         decisions: batch,
                         in: decisionInput.sceneGraph,
@@ -757,8 +809,15 @@ public actor DefaultRedactionPipeline: RedactionPipeline {
                         thresholdPolicy: decisionInput.thresholdPolicy,
                         allowsExplicitKeepOverride: decisionInput.allowsExplicitKeepOverride,
                         hasCustomDirective: hasCustomDirective,
-                        clipRect: clipRect
+                        clipRect: clipRect,
+                        existingEnabledArea: fastEnabledArea + enabledSemanticArea,
+                        forceAreaProtected: areaCircuitOpen
                     )
+                    areaCircuitOpen = areaCircuitOpen || resolved.areaCircuitBreakerTriggered
+                    enabledSemanticArea += NodeDecisionResolver.computeEnabledArea(in: resolved.suggestions)
+                    if !resolved.discardedNodeIDs.isEmpty {
+                        continuation.yield(.degraded(.semanticError(message: "AI 返回了 \(resolved.discardedNodeIDs.count) 个无法定位的节点 ID，已忽略，请人工检查")))
+                    }
                     let fresh = resolved.suggestions.filter { emittedSemanticIDs.insert($0.id).inserted }
                     if !fresh.isEmpty {
                         for item in fresh {

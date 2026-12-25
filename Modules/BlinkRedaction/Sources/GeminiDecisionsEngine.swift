@@ -132,6 +132,13 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         OpenAIDecisionsEngine.buildQuestions(from: sceneGraph, maxQuestions: maxQuestions)
     }
 
+    public static func batchedQuestions(
+        from sceneGraph: ScreenSceneGraph,
+        maxQuestions: Int = maxQuestionsPerRequest
+    ) -> [[DecisionsQuestionItem]] {
+        OpenAIDecisionsEngine.batchedQuestions(from: sceneGraph, maxQuestions: maxQuestions)
+    }
+
     /// 解析 Gemini Decisions 响应 JSON 为带校准置信度的 `[NodeDecision]`。
     public static func parseDecisionsResponse(
         data: Data,
@@ -152,13 +159,19 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
         continuation: AsyncThrowingStream<SemanticDecisionEvent, Error>.Continuation
     ) async {
         let projection = input.aiProjection
-        let questions: [DecisionsQuestionItem]
+        let batches: [[DecisionsQuestionItem]]
         if let projection, projection.hasDecisionContent {
-            questions = OpenAIDecisionsEngine.buildQuestions(from: projection, maxQuestions: Self.maxQuestionsPerRequest)
+            batches = OpenAIDecisionsEngine.batchedQuestions(
+                from: projection,
+                maxQuestions: Self.maxQuestionsPerRequest
+            )
         } else {
-            questions = Self.buildQuestions(from: input.sceneGraph, maxQuestions: Self.maxQuestionsPerRequest)
+            batches = Self.batchedQuestions(
+                from: input.sceneGraph,
+                maxQuestions: Self.maxQuestionsPerRequest
+            )
         }
-        guard !questions.isEmpty else { return }
+        guard !batches.isEmpty else { return }
 
         let config: DecisionsAPIConfig
         if let override = input.decisionsAPIConfig {
@@ -197,13 +210,6 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
             )
         }
 
-        // 遵循 Gemini POST /v1beta/decisions 官方输入格式（`input` 多模态分片数组 + `questions` 字典映射）。
-        var parts: [GeminiDecisionInputPart] = []
-        if let somImage = input.somImageProvider?() {
-            parts.append(.inlineData(mimeType: "image/jpeg", base64Data: somImage.jpegData.base64EncodedString()))
-        }
-        parts.append(.text(promptText))
-
         let choiceCriteriaMap: [String: String] = Dictionary(
             uniqueKeysWithValues: OpenAIDecisionsEngine.choiceOptionSpecs.map { ($0.value, $0.description) }
         )
@@ -211,77 +217,117 @@ public final class GeminiDecisionsEngine: SemanticDecisionEngine, Sendable {
             "true": "需要打码以保护隐私或满足用户的打码要求",
             "false": "无需打码，保留原样",
         ]
-
-        var questionsMap: [String: GeminiDecisionQuestionPayload] = [:]
-        questionsMap.reserveCapacity(questions.count)
-        for item in questions {
-            let isChoice = (item.type == "choice")
-            questionsMap[item.id] = GeminiDecisionQuestionPayload(
-                type: isChoice ? "choice" : "noul",
-                instructions: item.question,
-                criteria: isChoice ? choiceCriteriaMap : noulCriteriaMap
-            )
-        }
-
-        let modelName = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload = GeminiDecisionsRequestPayload(
-            model: modelName,
-            input: .parts(parts),
-            questions: questionsMap
-        )
-
         let url = Self.endpointURL(base: baseURL)
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = TimeInterval(max(5, config.timeoutSeconds))
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        Self.applyGeminiAuthHeader(to: &request, apiKey: apiKey)
 
-        do {
-            request.httpBody = try JSONEncoder().encode(payload)
-            let (data, response) = try await session.data(for: request)
+        for (batchIndex, questions) in batches.enumerated() {
             if Task.isCancelled { return }
-            guard let http = response as? HTTPURLResponse else {
-                continuation.yield(.degraded(.semanticError(message: "Gemini 决策端点返回非 HTTP 响应")))
-                return
-            }
-            guard (200 ... 299).contains(http.statusCode) else {
-                let err = OpenAIDecisionsEngine.mapHTTPError(statusCode: http.statusCode, data: data)
-                BlinkLog.redaction.error("gemini decisions api http error \(http.statusCode): \(err.localizedDescription)")
-                if err == .rateLimited {
-                    continuation.yield(.degraded(.rateLimitedOrBusy))
-                } else {
-                    continuation.yield(.degraded(.semanticError(message: err.localizedDescription)))
-                }
+            let expectedIDs = Set(questions.map(\.id))
+
+            // 预脱敏 gate 失败时必须阻断整个远程调用，而不是仅移除图像后继续上传文本。
+            guard let somImage = input.somImageProvider?() else {
+                BlinkLog.redaction.error("gemini decisions request blocked: pre-redacted SoM image unavailable")
+                continuation.yield(.degraded(.semanticError(message: DecisionsAPIError.preRedactionGateBlocked.localizedDescription)))
                 return
             }
 
-            if let projection, projection.hasDecisionContent {
-                let env = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(data: data, projection: projection)
-                if !env.isEmpty {
-                    continuation.yield(.envelope(env))
-                }
-            } else {
-                let parsed = try Self.parseDecisionsResponse(
-                    data: data,
-                    sceneGraph: input.sceneGraph,
-                    allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+            let parts: [GeminiDecisionInputPart] = [
+                .inlineData(
+                    mimeType: "image/jpeg",
+                    base64Data: somImage.jpegData.base64EncodedString()
+                ),
+                .text(promptText),
+            ]
+
+            var questionsMap: [String: GeminiDecisionQuestionPayload] = [:]
+            questionsMap.reserveCapacity(questions.count)
+            for item in questions {
+                let isChoice = (item.type == "choice")
+                questionsMap[item.id] = GeminiDecisionQuestionPayload(
+                    type: isChoice ? "choice" : "noul",
+                    instructions: item.question,
+                    criteria: isChoice ? choiceCriteriaMap : noulCriteriaMap
                 )
-                if !parsed.isEmpty {
-                    continuation.yield(.decisions(parsed))
-                }
             }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch let urlError as URLError where urlError.code == .timedOut {
-            BlinkLog.redaction.warning("gemini decisions api timed out")
-            continuation.yield(.degraded(.timeout))
-        } catch {
-            BlinkLog.redaction.error("gemini decisions api failed: \(error.localizedDescription)")
-            continuation.yield(.degraded(.semanticError(message: error.localizedDescription)))
+
+            let modelName = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payload = GeminiDecisionsRequestPayload(
+                model: modelName,
+                input: .parts(parts),
+                questions: questionsMap
+            )
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = TimeInterval(max(5, config.timeoutSeconds))
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            Self.applyGeminiAuthHeader(to: &request, apiKey: apiKey)
+
+            do {
+                request.httpBody = try JSONEncoder().encode(payload)
+                let (data, response) = try await session.data(for: request)
+                if Task.isCancelled { return }
+                guard let http = response as? HTTPURLResponse else {
+                    continuation.yield(.degraded(.semanticError(message: "Gemini 决策端点返回非 HTTP 响应")))
+                    return
+                }
+                guard (200 ... 299).contains(http.statusCode) else {
+                    let err = OpenAIDecisionsEngine.mapHTTPError(statusCode: http.statusCode, data: data)
+                    BlinkLog.redaction.error("gemini decisions api http error \(http.statusCode): \(err.localizedDescription)")
+                    if err == .rateLimited {
+                        continuation.yield(.degraded(.rateLimitedOrBusy))
+                    } else {
+                        continuation.yield(.degraded(.semanticError(message: err.localizedDescription)))
+                    }
+                    return
+                }
+
+                if OpenAIDecisionsEngine.rawResponseHasTruncation(data) {
+                    continuation.yield(.degraded(.semanticError(message: "Gemini 决策响应被截断，已保留当前结果，请重试")))
+                    return
+                }
+                if let projection, projection.hasDecisionContent {
+                    let env = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+                        data: data,
+                        projection: projection,
+                        expectedIDs: questions.compactMap { Int($0.id.trimmingCharacters(in: CharacterSet(charactersIn: "Ss"))) }
+                    )
+                    if !env.parseStatus.isUsable {
+                        continuation.yield(.degraded(.semanticError(message: "Gemini 决策响应不完整或格式非法（批次 \(batchIndex + 1)/\(batches.count)）：\(OpenAIDecisionsEngine.describeParseStatus(env.parseStatus))")))
+                        return
+                    }
+                    if !env.isEmpty {
+                        continuation.yield(.envelope(env))
+                    }
+                } else {
+                    let rawItems = try OpenAIDecisionsEngine.parseRawDecisionItems(from: data)
+                    let coverage = OpenAIDecisionsEngine.validateRawAnswerCoverage(rawItems, expectedIDs: expectedIDs)
+                    guard coverage.isUsable else {
+                        continuation.yield(.degraded(.semanticError(message: "Gemini 决策响应未覆盖全部问题：\(OpenAIDecisionsEngine.describeParseStatus(coverage))")))
+                        return
+                    }
+                    let parsed = try Self.parseDecisionsResponse(
+                        data: data,
+                        sceneGraph: input.sceneGraph,
+                        allowsExplicitKeepOverride: input.allowsExplicitKeepOverride
+                    )
+                    if !parsed.isEmpty {
+                        continuation.yield(.decisions(parsed))
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch let urlError as URLError where urlError.code == .timedOut {
+                BlinkLog.redaction.warning("gemini decisions api timed out")
+                continuation.yield(.degraded(.timeout))
+                return
+            } catch {
+                BlinkLog.redaction.error("gemini decisions api failed: \(error.localizedDescription)")
+                continuation.yield(.degraded(.semanticError(message: error.localizedDescription)))
+                return
+            }
         }
     }
 

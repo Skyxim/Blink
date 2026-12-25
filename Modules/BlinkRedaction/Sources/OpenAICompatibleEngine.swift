@@ -216,6 +216,10 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                     continuation.yield(.decisions(batch))
                 }
             case let .envelope(env):
+                if !env.parseStatus.isUsable {
+                    continuation.yield(.degraded(.semanticError(message: "AI 决策响应无效：\(Self.describeParseStatus(env.parseStatus))")))
+                    return
+                }
                 if !env.isEmpty {
                     continuation.yield(.envelope(env))
                 }
@@ -270,6 +274,11 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                     }
                     enqueueNext()
                 case let .envelope(env):
+                    if !env.parseStatus.isUsable {
+                        continuation.yield(.degraded(.semanticError(message: "AI 决策响应无效：\(Self.describeParseStatus(env.parseStatus))")))
+                        group.cancelAll()
+                        return
+                    }
                     if !env.isEmpty {
                         continuation.yield(.envelope(env))
                     }
@@ -347,6 +356,12 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                         modelName: modelName,
                         userPrompt: userPrompt,
                         decisionItemCount: decisionItemCount,
+                        // chunk.lineIndices 包含结构投影的语境行；只有 rawFallbackLineIndices 才是需要模型回答的原始后备行。
+                        expectedIDs: Set(chunk.slotIDs).union(
+                            chunk.lineIndices.filter(projection.rawFallbackLineIndices.contains).map {
+                                AIInputCompletenessValidator.rawLineID(for: $0)
+                            }
+                        ),
                         apiKey: apiKey,
                         timeout: timeout
                     )
@@ -364,6 +379,11 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                 }
                 switch outcome {
                 case let .envelope(env):
+                    if !env.parseStatus.isUsable {
+                        continuation.yield(.degraded(.semanticError(message: "AI 决策响应无效：\(Self.describeParseStatus(env.parseStatus))")))
+                        group.cancelAll()
+                        return
+                    }
                     if !env.isEmpty {
                         continuation.yield(.envelope(env))
                     }
@@ -391,6 +411,7 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         modelName: String,
         userPrompt: String,
         decisionItemCount: Int,
+        expectedIDs: Set<Int>,
         apiKey: String?,
         timeout: TimeInterval
     ) async -> DecisionChunkOutcome {
@@ -399,7 +420,8 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
         let dynamicMaxTokens = Self.projectionDecisionMaxTokens(
             decisionItemCount: decisionItemCount
         )
-        var formatTier = await EndpointCapabilityCache.shared.responseFormatTier(for: cacheKey)
+        // 每次调用从严格档位开始协商，避免进程级能力缓存让同端点同模型的另一请求跳过完整性约束。
+        var formatTier = EndpointResponseFormatTier.jsonSchemaStrict
         var thinkingMode = await EndpointCapabilityCache.shared.thinkingMode(for: cacheKey)
         var rejectedThinkingMode: EndpointThinkingMode?
         var exhaustedThinkingMode: EndpointThinkingMode?
@@ -444,10 +466,22 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                     continue
                 }
 
-                await EndpointCapabilityCache.shared.setResponseFormatTier(formatTier, for: cacheKey)
+                let trimmedContent = result.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if result.finishReason?.lowercased() == "length" {
+                    return .degraded(.semanticError(message: "AI 输出达到 token 上限，决策结果被截断，请缩短选区或减少节点后重试"))
+                }
+                guard !trimmedContent.isEmpty else {
+                    return .degraded(.semanticError(message: "AI 端点返回空响应，无法确认是否无敏感内容"))
+                }
                 await EndpointCapabilityCache.shared.markThinkingModeSucceeded(thinkingMode, for: cacheKey)
                 let envelope = DecisionEnvelopeParser.parse(result.content)
-                return .envelope(envelope)
+                // 兼容端点即使降级到无 Structured Outputs，也不能把缺项或重复答案静默当作无命中。
+                let reconciled = DecisionEnvelopeParser.reconcile(
+                    envelope,
+                    expectedIDs: expectedIDs,
+                    requireComplete: true
+                )
+                return .envelope(reconciled)
             } catch let OpenAICompatibleError.httpError(statusCode, message) where statusCode == 400 || statusCode == 422 {
                 let loweredMessage = message.lowercased()
                 let rejectsThinkingParameter = loweredMessage.contains("thinking")
@@ -469,7 +503,6 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                    let fallbackTier = formatTier.nextFallback
                 {
                     formatTier = fallbackTier
-                    await EndpointCapabilityCache.shared.setResponseFormatTier(fallbackTier, for: cacheKey)
                     continue
                 }
                 if thinkingMode != .standard,
@@ -523,7 +556,17 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
                 includeResponseFormat: false,
                 maxTokensOverride: dynamicMaxTokens
             )
-            return .decisions(CompactDecisionParser.parse(content))
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return .degraded(.semanticError(message: "AI 端点返回空响应，无法确认是否无敏感内容"))
+            }
+            let parsed = CompactDecisionParser.parse(content)
+            if parsed.isEmpty,
+               !["none", "null", "无", "[]", "{}"].contains(trimmed.lowercased())
+            {
+                return .degraded(.semanticError(message: "AI 节点决策输出无法解析"))
+            }
+            return .decisions(parsed)
         } catch is CancellationError {
             return .cancelled
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -608,6 +651,21 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
     }
 
     // MARK: - 核心推理执行
+
+    static func describeParseStatus(_ status: DecisionParseStatus) -> String {
+        switch status {
+        case .complete, .noFindings:
+            return "完整"
+        case let .invalid(message):
+            return message
+        case .truncated:
+            return "输出被截断"
+        case let .incomplete(_, missingIDs, duplicateIDs):
+            if !duplicateIDs.isEmpty { return "存在重复答案 \(duplicateIDs.sorted())" }
+            if !missingIDs.isEmpty { return "缺少答案 \(missingIDs.sorted())" }
+            return "答案不完整"
+        }
+    }
 
     private func executeAnalysis(
         input: SemanticInput,
@@ -1156,10 +1214,17 @@ public final class OpenAICompatibleEngine: ReportingSemanticRedactionEngine, Sem
             throw OpenAICompatibleError.invalidResponse(error.localizedDescription)
         }
 
-        guard let message = decoded.choices.first?.message else {
+        guard let choice = decoded.choices.first else {
             throw OpenAICompatibleError.invalidResponse("choices is empty")
         }
-        if let content = message.content?.joinedText, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let reason = choice.finishReason?.lowercased(),
+           ["length", "max_tokens", "max_output_tokens"].contains(reason)
+        {
+            throw OpenAICompatibleError.invalidResponse("assistant output was truncated (finish_reason=\(reason))")
+        }
+        if let content = choice.message.content?.joinedText,
+           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             return content
         }
         throw OpenAICompatibleError.invalidResponse("assistant message content is empty")

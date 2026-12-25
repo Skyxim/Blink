@@ -142,6 +142,11 @@ public struct AIProjection: Sendable {
         !slotsByID.isEmpty || !rawFallbackLineIndices.isEmpty
     }
 
+    /// 是否包含任何可发送给模型的投影内容（含仅用于语境的标签）。
+    public var hasRenderableContent: Bool {
+        !sections.isEmpty || !(rawFallbackText?.isEmpty ?? true)
+    }
+
     public struct RenderedSection: Sendable, Hashable {
         public let clusterID: Int
         public let text: String

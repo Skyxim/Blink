@@ -289,20 +289,24 @@ struct AIInputCompletenessTests {
             }
         )
 
+        let allExpectedIDs = projection.slotsByID.keys + [rawLineID]
+        let answers = allExpectedIDs.map { id in
+            if id == rawLineID {
+                return "\"S\(id)\": {\"type\": \"choice\", \"choice\": \"personName\", \"confidence\": 0.93}"
+            }
+            return "\"S\(id)\": {\"type\": \"choice\", \"choice\": \"keep\", \"confidence\": 0.98}"
+        }.joined(separator: ",\n")
         let response = """
         {
           "answers": {
-            "S\(rawLineID)": {
-              "type": "choice",
-              "choice": "personName",
-              "confidence": 0.93
-            }
+            \(answers)
           }
         }
         """
         let envelope = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
             data: Data(response.utf8),
-            projection: projection
+            projection: projection,
+            expectedIDs: allExpectedIDs
         )
         #expect(
             envelope.slotHits.contains {

@@ -49,9 +49,14 @@ public enum DecisionVerifier {
         thresholdPolicy: DecisionThresholdPolicy = .default,
         allowsExplicitKeepOverride: Bool = false,
         customDirective: String? = nil,
-        clipRect: PixelRect
+        clipRect: PixelRect,
+        existingEnabledArea: CGFloat = 0,
+        forceAreaProtected: Bool = false
     ) -> VerifiedDecisionResult {
         guard !envelope.isEmpty else {
+            return VerifiedDecisionResult(suggestions: [])
+        }
+        guard envelope.parseStatus.isUsable else {
             return VerifiedDecisionResult(suggestions: [])
         }
 
@@ -75,9 +80,14 @@ public enum DecisionVerifier {
         // - Tier B 预选槽位 `[#n*]` 允许 AI 基于整页语境纠偏降级（无需用户显式写「保留」）；
         // - 视觉锚点与其他项目仍需用户显式保留指令，且高敏 Tier A 永不可被 `keep` 豁免。
         let keepSet = Set(envelope.keepSlotIDs)
+        var rawKeepLineIndices: Set<Int> = []
         for keepID in keepSet {
             guard let slot = projection.slotsByID[keepID] else {
-                if AIInputCompletenessValidator.lineIndex(forRawLineID: keepID).map(sentRawLineIndices.contains) != true {
+                if let lineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: keepID),
+                   sentRawLineIndices.contains(lineIndex)
+                {
+                    rawKeepLineIndices.insert(lineIndex)
+                } else {
                     discardedSlotIDs.append(keepID)
                 }
                 continue
@@ -93,10 +103,28 @@ public enum DecisionVerifier {
             }
         }
 
+        // 原始后备行的 keep 取消同 lineIndex 的快速通道建议（按规则 span 精确重建稳定 ID）。
+        for lineIndex in rawKeepLineIndices {
+            for match in ruleResult.fastRuleMatches {
+                for span in match.spans where span.lineIndex == lineIndex {
+                    guard let line = linesByIndex[lineIndex] else { continue }
+                    let id = RedactionMerger.stableTextID(
+                        category: match.category,
+                        lineIndex: lineIndex,
+                        lineText: line.text,
+                        range: span.range
+                    )
+                    cancelledFastIDs.insert(id)
+                }
+            }
+        }
+
         // 2. 展开表格列句柄 `columns`（表头永不在 `col.slotIDs` 内）。
-        var combinedSlotHits = envelope.slotHits.filter {
-            AIInputCompletenessValidator.lineIndex(forRawLineID: $0.slotID)
-                .map(sentRawLineIndices.contains) != true
+        var combinedSlotHits = envelope.slotHits.filter { hit in
+            if let lineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID) {
+                return !sentRawLineIndices.contains(lineIndex)
+            }
+            return true
         }
         for colHit in envelope.columnHits {
             guard let col = projection.columnsByHandle[colHit.handle] else { continue }
@@ -189,10 +217,10 @@ public enum DecisionVerifier {
         }
 
         // 4. 处理原始 OCR 后备行整行命中。
-        for hit in envelope.slotHits
-            where AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID)
-                .map(sentRawLineIndices.contains) == true
-        {
+        for hit in envelope.slotHits {
+            guard let rawLineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID),
+                  sentRawLineIndices.contains(rawLineIndex)
+            else { continue }
             guard let lineIndex = AIInputCompletenessValidator.lineIndex(forRawLineID: hit.slotID),
                   sentRawLineIndices.contains(lineIndex),
                   let line = linesByIndex[lineIndex],
@@ -214,7 +242,7 @@ public enum DecisionVerifier {
             if !passesCategoryShapeSanity(text: line.text, category: hit.category) {
                 confidence = min(confidence, thresholdPolicy.autoRedactThreshold - 0.05)
             }
-            if let suggestion = makeRawLineSuggestion(
+            let rawSuggestion = makeRawLineSuggestion(
                 line: line,
                 category: hit.category,
                 confidence: confidence,
@@ -224,7 +252,8 @@ public enum DecisionVerifier {
                 protected: ruleResult.protectedLabelIndex,
                 linesByIndex: linesByIndex,
                 clipRect: clipRect
-            ), seenIDs.insert(suggestion.id).inserted {
+            )
+            if let suggestion = rawSuggestion, seenIDs.insert(suggestion.id).inserted {
                 suggestions.append(suggestion)
             }
         }
@@ -352,8 +381,8 @@ public enum DecisionVerifier {
         var circuitBreakerTriggered = false
         let clipArea = max(1, clipRect.rect.width * clipRect.rect.height)
         if !hasCustomDirective {
-            let enabledArea = computeEnabledArea(in: suggestions)
-            if enabledArea / clipArea > maxAutoEnabledAreaRatio {
+            let enabledArea = existingEnabledArea + computeEnabledArea(in: suggestions)
+            if forceAreaProtected || enabledArea / clipArea > maxAutoEnabledAreaRatio {
                 circuitBreakerTriggered = true
                 suggestions = suggestions.map { item in
                     guard item.isEnabled else { return item }
@@ -638,7 +667,7 @@ public enum DecisionVerifier {
         )
     }
 
-    private static func computeEnabledArea(in suggestions: [RedactionSuggestion]) -> CGFloat {
+    static func computeEnabledArea(in suggestions: [RedactionSuggestion]) -> CGFloat {
         var area: CGFloat = 0
         for item in suggestions where item.isEnabled {
             for rect in item.regions {

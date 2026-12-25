@@ -219,6 +219,188 @@ struct NodeDecisionPipelineTests {
         #expect(breakerResult.suggestions.allSatisfy { !$0.isEnabled })
     }
 
+    @Test("决策信封区分无命中与畸形/截断状态，宽松文本不再误认解释数字")
+    func decisionEnvelopeParserStrictStates() {
+        let empty = DecisionEnvelopeParser.parse("{}")
+        #expect(empty.parseStatus == .noFindings)
+        #expect(empty.isEmpty)
+
+        let malformed = DecisionEnvelopeParser.parse(#"{"person_name": "not-an-array"}"#)
+        #expect(!malformed.parseStatus.isUsable)
+
+        let prose = DecisionEnvelopeParser.parse("我发现第 2 行可能敏感")
+        #expect(!prose.parseStatus.isUsable)
+        #expect(prose.slotHits.isEmpty)
+
+        let token = DecisionEnvelopeParser.parse("#2 credential")
+        #expect(token.parseStatus.isUsable)
+        #expect(token.slotHits.first?.slotID == 2)
+    }
+
+    @Test("Decisions API 缺项、重复、非法 ID 与截断响应均不被当作无命中")
+    func decisionsResponseCompletenessStates() throws {
+        let line = OCRLine(index: 0, text: "联系人：张三", bounds: PixelRect(x: 20, y: 20, width: 200, height: 24))
+        let graph = ScreenTextGraphBuilder.build(ocrLines: [line], imageSize: CGSize(width: 300, height: 100), cropRect: PixelRect(x: 0, y: 0, width: 300, height: 100))
+        let rule = RuleProjection.analyze(graph: graph, ocrLines: [line], config: .default)
+        let projection = AIProjection.build(graph: graph, ruleResult: rule, ocrLines: [line], visualDetections: [])
+        guard let slotID = projection.slotsByID.keys.first else {
+            Issue.record("synthetic projection should contain a slot")
+            return
+        }
+
+        let missing = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+            data: Data(#"{"answers":{}}"#.utf8),
+            projection: projection,
+            expectedIDs: [slotID]
+        )
+        #expect(!missing.parseStatus.isUsable)
+
+        let duplicate = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+            data: Data("""
+            {"answers":[
+              {"name":"S\(slotID)","choice":"personName","confidence":0.9},
+              {"name":"S\(slotID)","choice":"phone","confidence":0.8}
+            ]}
+            """.utf8),
+            projection: projection
+        )
+        #expect(!duplicate.parseStatus.isUsable)
+
+        let unknown = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+            data: Data(#"{"answers":{"S999999":{"choice":"personName","confidence":0.9}}}"#.utf8),
+            projection: projection
+        )
+        #expect(!unknown.parseStatus.isUsable)
+
+        let truncated = Data(#"{"answers":[],"finish_reason":"length"}"#.utf8)
+        #expect(OpenAIDecisionsEngine.rawResponseHasTruncation(truncated))
+
+        #expect(throws: DecisionsAPIError.self) {
+            _ = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
+                data: Data("""
+                {"answers":[
+                  {"name":"S\(slotID)","choice":"personName","confidence":1.5}
+                ]}
+                """.utf8),
+                projection: projection,
+                expectedIDs: [slotID]
+            )
+        }
+    }
+
+    @Test("Decisions 问题超过协议上限时自动分批覆盖全部槽位")
+    func decisionsQuestionBatchingCoversAllSlots() {
+        let lines = (0 ..< 6).map { idx in
+            OCRLine(
+                index: idx,
+                text: "第\(idx)行：联系人张三\(idx)",
+                bounds: PixelRect(x: 20, y: CGFloat(20 + idx * 30), width: 220, height: 22)
+            )
+        }
+        let crop = PixelRect(x: 0, y: 0, width: 400, height: 260)
+        let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: CGSize(width: 400, height: 260), cropRect: crop)
+        let rule = RuleProjection.analyze(graph: graph, ocrLines: lines, config: .default)
+        let projection = AIProjection.build(graph: graph, ruleResult: rule, ocrLines: lines, visualDetections: [])
+        let batches = OpenAIDecisionsEngine.batchedQuestions(from: projection, maxQuestions: 1)
+        let ids = batches.flatMap { $0.map(\.id) }
+        #expect(ids.count == projection.slotsByID.count + projection.rawFallbackLineIndices.count)
+        #expect(Set(ids).count == ids.count)
+        #expect(batches.allSatisfy { $0.count <= 1 })
+    }
+
+    @Test("跨批次面积保护累计生效并保持待确认")
+    func crossBatchAreaProtection() {
+        let clip = PixelRect(x: 0, y: 0, width: 100, height: 100)
+        let first = RedactionSuggestion(
+            id: SuggestionID("a"),
+            regions: [PixelRect(x: 0, y: 0, width: 35, height: 100)],
+            category: .custom,
+            source: .semantic(engineID: "mock"),
+            style: .solidBlock,
+            isEnabled: true
+        )
+        let area = NodeDecisionResolver.computeEnabledArea(in: [first])
+        #expect(area == 3500)
+        #expect(area + 3500 > clip.rect.width * clip.rect.height * DecisionVerifier.maxAutoEnabledAreaRatio)
+
+        // 已有 35% 启用面积时，新的 35% 批次在累计后必须降级为待确认。
+        let line = OCRLine(index: 0, text: "测试", bounds: PixelRect(x: 0, y: 0, width: 35, height: 100))
+        let graph = ScreenLayoutAnalyzer.analyze(
+            ocrLines: [line],
+            visualDetections: [],
+            imageSize: CGSize(width: 100, height: 100),
+            cropRect: clip
+        )
+        let candidateIDs = graph.candidatesByID.keys
+        let decisions = candidateIDs.map {
+            NodeDecision(nodeID: $0, action: .redact, category: .custom, confidence: 1.0)
+        }
+        let result = NodeDecisionResolver.resolve(
+            decisions: decisions,
+            in: graph,
+            ocrLines: [line],
+            engineID: .openAICompatible,
+            config: .default,
+            clipRect: clip,
+            existingEnabledArea: 3500
+        )
+        #expect(result.areaCircuitBreakerTriggered)
+        #expect(result.suggestions.allSatisfy { !$0.isEnabled })
+    }
+
+    @Test("Decisions API 预脱敏 gate 失败时阻断整个远程调用")
+    func decisionsGateBlocksRequest() async throws {
+        let lines = [
+            OCRLine(index: 0, text: "联系人：张三", bounds: PixelRect(x: 20, y: 20, width: 200, height: 24)),
+        ]
+        let cropRect = PixelRect(x: 0, y: 0, width: 300, height: 100)
+        let graph = ScreenTextGraphBuilder.build(ocrLines: lines, imageSize: CGSize(width: 300, height: 100), cropRect: cropRect)
+        let rule = RuleProjection.analyze(graph: graph, ocrLines: lines, config: .default)
+        let projection = AIProjection.build(graph: graph, ruleResult: rule, ocrLines: lines, visualDetections: [])
+        let config = DecisionsAPIConfig(
+            provider: .openAI,
+            baseURL: "https://openai-decisions.test/v1",
+            modelName: "gpt-6-luna"
+        )
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [DecisionsMockURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        let counter = LockedBox(0)
+        DecisionsMockURLProtocol.setHandler(forHost: "openai-decisions.test") { _ in
+            counter.set(counter.get() + 1)
+            throw URLError(.badServerResponse)
+        }
+        let engine = OpenAIDecisionsEngine(
+            configProvider: { config },
+            secretStore: InMemoryDecisionSecretStore(secret: "test-secret-placeholder"),
+            session: session
+        )
+        let input = SemanticDecisionInput(
+            sceneGraph: ScreenSceneGraph(
+                imageSize: .zero,
+                cropRect: cropRect,
+                regions: [],
+                maskedLines: [],
+                candidateSpansByLine: [:],
+                candidatesByID: [:],
+                tableColumnsByID: [:]
+            ),
+            textGraph: graph,
+            ruleProjection: rule,
+            aiProjection: projection,
+            prompt: SemanticPromptBuilder.build(preset: BuiltInPromptPresets.general, customDirective: nil),
+            somImageProvider: { nil },
+            decisionsAPIConfig: config
+        )
+
+        var degrades: [DegradeReason] = []
+        for try await event in engine.decide(input) {
+            if case let .degraded(reason) = event { degrades.append(reason) }
+        }
+        #expect(counter.get() == 0)
+        #expect(degrades.contains { $0.localizedMessage.contains("阻断") })
+    }
+
     // MARK: - 5. LocalPreRedactionGate（真实像素级 RGB(0,0,0) 校验 + 文本防泄露熔断）
 
     @Test("LocalPreRedactionGate 真实像素级验证高敏涂黑区域所有像素严格为 RGB(0,0,0) 且阻断原文泄露")
@@ -361,17 +543,26 @@ struct NodeDecisionPipelineTests {
             capturedOpenAIAuth.set(request.value(forHTTPHeaderField: "Authorization"))
             capturedOpenAIBody.set(Self.readBody(from: request))
             capturedOpenAIURL.set(request.url?.absoluteString)
-            let json = """
-            {
-              "answers": [
-                {"name": "N0", "type": "choice", "choice": "personName", "confidence": 0.91},
-                {"name": "F1", "type": "predicate", "probability": 0.88, "confidence": 0.88},
-                {"name": "F2", "type": "predicate", "probability": 0.08, "confidence": 0.92}
-              ]
+            let body = Self.readBody(from: request)
+            let requestObject = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let questionObjects = try #require(requestObject["questions"] as? [[String: Any]])
+            let questionIDs = questionObjects.compactMap { $0["name"] as? String }
+            let answers = questionIDs.map { id -> [String: Any] in
+                switch id {
+                case "N0":
+                    return ["name": id, "type": "choice", "choice": "personName", "confidence": 0.91]
+                case "F1":
+                    return ["name": id, "type": "predicate", "probability": 0.88, "confidence": 0.88]
+                case "F2":
+                    return ["name": id, "type": "predicate", "probability": 0.08, "confidence": 0.92]
+                default:
+                    return ["name": id, "type": "choice", "choice": "keep", "confidence": 0.95]
+                }
             }
-            """
+            let responseObject: [String: Any] = ["answers": answers]
+            let json = try JSONSerialization.data(withJSONObject: responseObject)
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            return (resp, Data(json.utf8))
+            return (resp, json)
         }
 
         let secretStore = InMemoryDecisionSecretStore(secret: "test-secret-placeholder")
@@ -422,16 +613,25 @@ struct NodeDecisionPipelineTests {
             capturedGeminiHeader.set(request.value(forHTTPHeaderField: "x-goog-api-key"))
             capturedGeminiURL.set(request.url?.absoluteString)
             capturedGeminiBody.set(Self.readBody(from: request))
-            let json = """
-            {
-              "answers": {
-                "N0": {"type": "choice", "choice": "personName", "confidence": 0.52},
-                "F1": {"type": "noul", "probability": 0.96, "confidence": 0.96}
-              }
+            let body = Self.readBody(from: request)
+            let requestObject = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let questionMap = try #require(requestObject["questions"] as? [String: Any])
+            var answers: [String: Any] = [:]
+            for id in questionMap.keys {
+                switch id {
+                case "N0":
+                    answers[id] = ["type": "choice", "choice": "personName", "confidence": 0.52]
+                case "F1":
+                    answers[id] = ["type": "noul", "probability": 0.96, "confidence": 0.96]
+                case "F2":
+                    answers[id] = ["type": "noul", "probability": 0.08, "confidence": 0.92]
+                default:
+                    answers[id] = ["type": "choice", "choice": "keep", "confidence": 0.95]
+                }
             }
-            """
+            let json = try JSONSerialization.data(withJSONObject: ["answers": answers])
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            return (resp, Data(json.utf8))
+            return (resp, json)
         }
 
         let geminiConfig = DecisionsAPIConfig(
@@ -468,7 +668,6 @@ struct NodeDecisionPipelineTests {
         #expect(geminiBodyStr.contains("\"noul\""))
         #expect(geminiBodyStr.contains("\"criteria\""))
         #expect(geminiBodyStr.contains("\"inline_data\""))
-        #expect(geminiDecisions.count == 2)
         #expect(geminiDecisions.first(where: { $0.nodeID == CandidateNodeID("N0") })?.confidence == 0.52)
         #expect(geminiDecisions.first(where: { $0.nodeID == CandidateNodeID("F1") })?.action == .redact)
 
@@ -492,7 +691,8 @@ struct NodeDecisionPipelineTests {
             """
             let parsedEnv = try OpenAIDecisionsEngine.parseProjectionDecisionsResponse(
                 data: Data(projJSON.utf8),
-                projection: aiProjection
+                projection: aiProjection,
+                expectedIDs: [firstTextSlotID]
             )
             #expect(parsedEnv.slotHits.contains { $0.slotID == firstTextSlotID && $0.category == .financial })
         }
